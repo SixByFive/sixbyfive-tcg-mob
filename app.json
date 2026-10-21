@@ -2,7 +2,7 @@
   "expo": {
     "name": "SixByFive TCG",
     "slug": "sbf-tcg-mobile",
-    "version": "2.1.1",
+    "version": "2.2.0",
     "orientation": "portrait",
     "icon": "./assets/images/logo.png",
     "scheme": "tcgmobile",
@@ -34,12 +34,21 @@
               "scheme": "https",
               "host": "tcg.sixbyfive.com",
               "pathPrefix": "/reset-password"
+            },
+            {
+              "scheme": "https",
+              "host": "tcg.sixbyfive.com",
+              "pathPrefix": "/marketplace"
+            },
+            {
+              "scheme": "https",
+              "host": "tcg.sixbyfive.com",
+              "pathPrefix": "/profile"
             }
           ]
         }
       ],
-      "googleServicesFile": "./google-services.json",
-      "enableProguardInReleaseBuilds": true
+      "googleServicesFile": "./google-services.json"
     },
     "web": {
       "bundler": "metro",
@@ -48,6 +57,7 @@
     },
     "plugins": [
       ["./plugins/withNdkVersion", { "ndkVersion": "28.0.12433566" }],
+      "./plugins/withAndroidMinify",
       "expo-router",
       [
         "@stripe/stripe-react-native",

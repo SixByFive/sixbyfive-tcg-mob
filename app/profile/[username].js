@@ -158,11 +158,16 @@ function normalizeTabValue(value) {
 
 export default function PublicProfile() {
   const router = useRouter();
-  const { username: raw = "" } = useLocalSearchParams();
+  const { username: raw = "", tab: tabParam } = useLocalSearchParams();
   const username = String(raw).replace(/^@/, "");
 
   // Keep stable hook order; tab is normalized for robustness
-  const [tab, setTab] = useState("overview");
+  const [tab, setTab] = useState(() => normalizeTabValue(typeof tabParam === "string" ? tabParam : ""));
+
+  // Deep links like /profile/<name>?tab=wishlist (shared wishlist images point here)
+  useEffect(() => {
+    if (typeof tabParam === "string" && tabParam) setTab(normalizeTabValue(tabParam));
+  }, [tabParam]);
 
   const { data: meData } = useMeQuery({ fetchPolicy: "cache-first" });
   const meUsername = meData?.me?.username || "";

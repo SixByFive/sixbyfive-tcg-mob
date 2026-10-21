@@ -23,6 +23,8 @@ import {
   LeaveTradeFleedbackDocument,
 } from "../../graphql/documents";
 import { getApiBase } from "../../utils/getApiBase";
+import ShareImageButton from "../common/ShareImageButton";
+import { tradeShareImageUrl } from "../../utils/shareImages";
 
 function resolveUrl(url) {
   if (!url) return null;
@@ -228,7 +230,17 @@ export default function TradeDetailSheet({ trade, myUserId, visible, onClose, on
             <Text style={styles.navText}>{phase !== "detail" ? "← Back" : "Done"}</Text>
           </Pressable>
           <Text style={styles.headerTitle}>{headerTitle}</Text>
-          <View style={{ width: 48 }} />
+          {phase === "detail" && status === "INITIATED" && trade.initiatorId === myUserId ? (
+            <ShareImageButton
+              url={tradeShareImageUrl(trade.id)}
+              fileName="trade-offer.png"
+              title="Trade offer on SixByFive TCG"
+              message="Trade offer on SixByFive TCG"
+              style={{ width: 48 }}
+            />
+          ) : (
+            <View style={{ width: 48 }} />
+          )}
         </View>
 
         <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>

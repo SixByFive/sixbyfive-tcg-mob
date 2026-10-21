@@ -24,13 +24,14 @@ import {
   FlatList,
   Image,
   Pressable,
-  Share,
   StyleSheet,
   Text,
   View,
 } from "react-native";
 import { COLORS } from "../../../theme/colors";
 import CardImageFallback from "../../common/CardImageFallback";
+import ShareImageButton from "../../common/ShareImageButton";
+import { wishlistShareImageUrl, wishlistPageUrl } from "../../../utils/shareImages";
 
 import { gql, useApolloClient, useLazyQuery, useQuery } from "@apollo/client";
 import { CardByIdDocument } from "../../../graphql/documents";
@@ -881,17 +882,15 @@ export default function WishlistTab({
         <Text style={styles.cardTitle}>{title}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           {username ? (
-            <Pressable
-              hitSlop={8}
-              onPress={() =>
-                Share.share({
-                  title: `${username}'s wishlist · SixByFive TCG`,
-                  message: `Check out what ${username} is hunting for!\nhttps://sixbyfive.co.uk/profile/${encodeURIComponent(username)}`,
-                })
-              }
-            >
-              <Text style={styles.shareBtn}>Share ↗</Text>
-            </Pressable>
+            <ShareImageButton
+              url={wishlistShareImageUrl(username)}
+              fileName={`${username}-wishlist.png`}
+              title={`${username}'s wishlist · SixByFive TCG`}
+              message={`Check out what ${username} is hunting for!`}
+              link={wishlistPageUrl(username)}
+              label="Share ↗"
+              style={{ minWidth: 0 }}
+            />
           ) : null}
           {typeof onViewAll === "function" ? (
             <Pressable onPress={onViewAll} hitSlop={8}>

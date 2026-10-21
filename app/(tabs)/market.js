@@ -14,6 +14,7 @@ import {
 } from "react-native";
 import { useMutation } from "@apollo/client";
 import { useQuery } from "@apollo/client";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import EditListingSheet from "../../components/market/EditListingSheet";
 
 import EmptyState from "../../components/common/EmptyState";
@@ -68,6 +69,7 @@ const MARKET_PARTNERS = [
 import {
   BrowseListingsDocument,
   HasAgreedToMarketplaceRulesDocument,
+  ListingByIdDocument,
   MyMarketListingsDocument,
   DeleteListingDocument,
   MeDocument,
@@ -86,6 +88,29 @@ export default function MarketTab() {
   const [browsePage, setBrowsePage] = useState(0);
   const BROWSE_PAGE_SIZE = 24;
   const [selectedListing, setSelectedListing] = useState(null);
+
+  // Deep link: /marketplace/<id> redirects to /market?listing=<id> (see app/marketplace/[id].js)
+  const router = useRouter();
+  const { listing: listingParam } = useLocalSearchParams();
+  const deepLinkId = typeof listingParam === "string" ? listingParam : "";
+  const { data: deepLinkData, error: deepLinkError } = useQuery(ListingByIdDocument, {
+    variables: { id: deepLinkId },
+    skip: !deepLinkId,
+    fetchPolicy: "network-only",
+  });
+  useEffect(() => {
+    if (!deepLinkId) return;
+    const found = deepLinkData?.listing;
+    if (found?.id) {
+      setSelectedListing(found);
+    } else if (deepLinkData || deepLinkError) {
+      Alert.alert("Listing unavailable", "This listing has been sold or removed.");
+    } else {
+      return;
+    }
+    // Clear the param so closing the sheet doesn't re-open it
+    router.setParams({ listing: undefined });
+  }, [deepLinkId, deepLinkData, deepLinkError]); // eslint-disable-line react-hooks/exhaustive-deps
   const [showCreateListing, setShowCreateListing] = useState(false);
   const [showBulkLot, setShowBulkLot] = useState(false);
   const [proofListing, setProofListing] = useState(null);

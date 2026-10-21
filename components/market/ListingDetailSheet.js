@@ -21,6 +21,8 @@ import SellerTierBadge from "./SellerTierBadge";
 import SellerReviewsSheet from "./SellerReviewsSheet";
 import ProposeTradeSheet from "./ProposeTradeSheet";
 import CheckoutSheet from "./CheckoutSheet";
+import ShareImageButton from "../common/ShareImageButton";
+import { listingShareImageUrl, listingPageUrl } from "../../utils/shareImages";
 
 const COND = {
   NM: { color: "#10b981", label: "Near Mint" },
@@ -122,6 +124,16 @@ export default function ListingDetailSheet({ listing, visible, onClose }) {
           <Text style={styles.headerTitle} numberOfLines={1}>
             {info.name || listing.cardId || "Listing"}
           </Text>
+          {(!listing.status || listing.status === "ACTIVE") && listing.id ? (
+            <ShareImageButton
+              url={listingShareImageUrl(listing.id)}
+              fileName={`listing-${listing.id}.png`}
+              title={info.name || listing.title || "Listing on SixByFive TCG"}
+              message={info.name || listing.title || "Listing on SixByFive TCG"}
+              link={listingPageUrl(listing.id)}
+              style={{ marginRight: 16 }}
+            />
+          ) : null}
           <Pressable onPress={handleClose} hitSlop={12}>
             <Text style={styles.doneText}>Done</Text>
           </Pressable>

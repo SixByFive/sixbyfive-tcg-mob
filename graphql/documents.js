@@ -674,6 +674,18 @@ export const BrowseListingsDocument = gql`
   }
 `;
 
+// Single listing by id — used by the /marketplace/<id> deep link so a shared
+// listing opens straight into ListingDetailSheet.
+export const ListingByIdDocument = gql`
+  query ListingById($id: ID!) {
+    listing(id: $id) {
+      ... on CardListing {
+        ${CARD_LISTING_FIELDS}
+      }
+    }
+  }
+`;
+
 export const MyMarketListingsDocument = gql`
   query MyMarketListings($limit: Int, $offset: Int) {
     myListings(limit: $limit, offset: $offset) {

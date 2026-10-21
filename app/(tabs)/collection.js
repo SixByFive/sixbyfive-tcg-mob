@@ -43,6 +43,8 @@ import EditCollectionModal from "../../components/collection/EditCollectionModal
 import RemoveQuantityModal from "../../components/collection/RemoveQuantityModal";
 import TopControls from "../../components/collection/TopControls";
 import WishlistCardTile from "../../components/collection/WishlistCardTile";
+import ShareImageButton from "../../components/common/ShareImageButton";
+import { wishlistShareImageUrl, wishlistPageUrl } from "../../utils/shareImages";
 import WishlistPlaceholder from "../../components/collection/WishlistPlaceholder";
 import PageHeader from "../../components/common/PageHeader";
 import useToast from "../../hooks/useToast";
@@ -487,6 +489,7 @@ export default function CollectionTab() {
 
   const { data: meData } = useMeQuery({ fetchPolicy: "cache-first" });
   const userId = meData?.me?.id ?? null;
+  const meUsername = meData?.me?.username ?? null;
 
   /* -------- queries -------- */
   const {
@@ -1922,6 +1925,20 @@ export default function CollectionTab() {
         query={segment === "binders" ? binderQuery : ""}
         onChangeQuery={segment === "binders" ? setBinderQuery : () => {}}
       />
+
+      {segment === "wishlist" && meUsername ? (
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 16, paddingBottom: 8 }}>
+          <ShareImageButton
+            url={wishlistShareImageUrl(meUsername)}
+            fileName={`${meUsername}-wishlist.png`}
+            title="My wishlist · SixByFive TCG"
+            message={`Check out what ${meUsername} is hunting for!`}
+            link={wishlistPageUrl(meUsername)}
+            label="Share wishlist"
+            variant="pill"
+          />
+        </View>
+      ) : null}
 
       {loadingBySegment ? (
         <View style={styles.center}>
