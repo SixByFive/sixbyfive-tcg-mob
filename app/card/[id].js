@@ -1,390 +1,159 @@
 // app/card/[id].js
-// UPDATED (set name + image + provider-agnostic pricing + new history hook + shared actions):
-// - Imports usePriceHistory from components/card/usePriceHistory.
-// - Uses shared useCollectionWishlistActions for add-to-collection / wishlist parity with Collection tab.
-// - Removes local range state; uses the hook's range to avoid mismatches.
-// - [FIX] Add AddToCollectionDocument fallback so actions work even if the shared hook isn't loaded.
+// One card from the REST catalog: its picture, a picker for its variants, the chosen variant's price (with where it is
+// from and how old it is), its price history, and adding that variant to the collection or wishlist.
+//
+// Route params: id (required); name, number, setName, image as placeholders while the card loads; variation to select
+// the variant of a saved entry; hideActions to leave out the add buttons.
 
-import { useMutation, useQuery } from "@apollo/client";
+import { useMutation } from "@apollo/client";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import React, { useMemo } from "react";
-import {
-  ActivityIndicator,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
-
-import {
-  AddToCollectionDocument,
-  AddToWishlistDocument,
-  CardByIdDocument as CARD_BY_ID,
-} from "../../graphql/documents";
-import { useMeQuery } from "../../hooks/useMeQuery";
-
-import useToast from "../../hooks/useToast";
-import { COLORS } from "../../theme/colors";
-import { getBestPrice } from "../../utils/cards";
+import React, { useEffect, useMemo, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import CardHeader from "../../components/card/CardHeader";
 import CardImageBlock from "../../components/card/CardImageBlock";
 import InfoCard from "../../components/card/InfoCard";
 import PricingHistory from "../../components/card/PricingHistory";
 import usePriceHistory from "../../components/card/usePriceHistory";
+import { AddToWishlistDocument } from "../../graphql/documents";
 import { useCollectionWishlistActions } from "../../hooks/useCollectionWishlistActions";
+import useToast from "../../hooks/useToast";
+import { COLORS } from "../../theme/colors";
+import { fetchCard } from "../../utils/catalogApi";
+import {
+  canonicalVariantForBackend,
+  initialVariationFor,
+  priceCaptionFor,
+  priceRowFor,
+  savedVariantKey,
+  variantImageFor,
+  variationKeysFor,
+} from "../../utils/cardVariations";
+import { formatVariationFor } from "../../utils/formatVariation";
+import { pickDisplayPrice, priceRowsOf, relativeAge } from "../../utils/variantPrices";
 
-import inferSetEra from "../../utils/setEra.native";
+const param = (value) => (value ? String(value) : "");
 
-/* ----------------------- helpers ----------------------- */
-function isNum(x) { return typeof x === "number" && Number.isFinite(x); }
-function canonicalVariant(v) {
-  const s = String(v ?? "normal").toLowerCase().trim();
-  if (!s) return "normal";
-  if (["reverse","reverse holo","reverse-holo","reverseholo","reverseholofoil"].includes(s)) return "reverseHolofoil";
-  if (["holo","holofoil","holo foil"].includes(s)) return "holofoil";
-  if (["first edition","firstedition","1st edition","1stedition"].includes(s)) return "firstEdition";
-  return s;
-}
-function pickMarketishValue(p) {
-  if (!p) return undefined;
-  return (
-    (isNum(p.market) ? p.market : undefined) ??
-    (isNum(p.gbp) ? p.gbp : undefined) ??
-    (isNum(p.mid) ? p.mid : undefined) ??
-    (isNum(p.low) ? p.low : undefined) ??
-    (isNum(p.high) ? p.high : undefined)
-  );
-}
-function hasAnyPriceValue(p) {
-  return isNum(p?.market) || isNum(p?.gbp) || isNum(p?.mid) || isNum(p?.low) || isNum(p?.high);
-}
-function localBestPrice(prices = []) {
-  if (!Array.isArray(prices) || prices.length === 0) return null;
-  const rows = prices
-    .map((r) => (r ? { ...r, _v: canonicalVariant(r.variation ?? r.variant) } : null))
-    .filter(Boolean)
-    .filter(hasAnyPriceValue);
-  if (!rows.length) return null;
-  const pref = ["normal", "holofoil", "holo", "reverseHolofoil", "reverse"];
-  for (const key of pref) {
-    const hit = rows.find((r) => r._v === key && pickMarketishValue(r) != null);
-    if (hit) return hit;
-  }
-  return rows.find((r) => pickMarketishValue(r) != null) || null;
-}
-
-/* --- id / set / image helpers --- */
-function parseCardId(id) {
-  if (typeof id !== "string") return { setCode: null, number: null };
-  const parts = id.split("-");
-  if (parts.length < 2) return { setCode: null, number: null };
-  const setCode = parts[0]?.trim() || null;
-  const numberRaw = parts.slice(1).join("-").trim();
-  const number = numberRaw || null;
-  return { setCode, number };
-}
-function toTitleCase(str) {
-  if (!str) return "";
-  return String(str).toLowerCase().split(/\s+/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
-}
-function looksLikeSetCode(s) { if (!s) return false; const v = String(s).trim(); return /^[a-z]{2,5}\d+(?:\.\d+)?$/i.test(v); }
-function normalizeSetCode(code) { if (!code) return ""; return String(code).trim().toLowerCase().replace(/\s+/g, ""); }
-
-const SET_CODE_TO_NAME_HINTS = {
-  sv01: "Scarlet & Violet",
-  sv02: "Paldea Evolved",
-  sv03: "Obsidian Flames",
-  "sv03.5": "151",
-  sv04: "Paradox Rift",
-  sv05: "Temporal Forces",
-  sv06: "Twilight Masquerade",
-  sv07: "Stellar Crown",
-  sv08: "Surging Sparks",
-};
-
-function lookupSetNameForCode(codeRaw) {
-  const c = normalizeSetCode(codeRaw);
-  if (!c) return "";
-  if (SET_CODE_TO_NAME_HINTS[c]) return SET_CODE_TO_NAME_HINTS[c];
-  const dotless = c.replace(/\./g, "");
-  if (dotless !== c && SET_CODE_TO_NAME_HINTS[dotless]) return SET_CODE_TO_NAME_HINTS[dotless];
-  return "";
-}
-function firstHumanName(...candidates) {
-  for (const c of candidates) {
-    const s = (c ?? "").toString().trim();
-    if (s && s.toLowerCase() !== "set" && !looksLikeSetCode(s)) return toTitleCase(s);
-  }
-  return "";
-}
-function deriveSetLabel({ paramSetName, serverSetName, nestedSetName, nestedSetCode, id, setCode }) {
-  const human = firstHumanName(paramSetName, serverSetName, nestedSetName);
-  if (human) return human;
-  const codeCandidates = [nestedSetCode, setCode, parseCardId(id).setCode].map(normalizeSetCode);
-  for (const code of codeCandidates) {
-    const hint = lookupSetNameForCode(code);
-    if (hint) return hint;
-  }
-  const fallbackCode = codeCandidates.find(Boolean);
-  return fallbackCode ? fallbackCode.toUpperCase() : "";
-}
-
-function pokemontcgFromParts(setCode, number, hires = true) {
-  if (!setCode || !number) return null;
-  const n = String(number).replace(/^0+/, "");
-  const suffix = hires ? "_hires" : "";
-  return `https://images.pokemontcg.io/${setCode}/${n}${suffix}.png`;
-}
-function tcgdexFromParts(setCode, number, era = null, quality = "high") {
-  if (!setCode || !number) return null;
-  const eraSlug = (era || inferSetEra({ code: setCode }) || "").toLowerCase().replace(/[^a-z]/g, "");
-  const numPadded = String(number).replace(/^0+/, "").padStart(3, "0");
-  if (!eraSlug) return null;
-  return `https://assets.tcgdex.net/en/${eraSlug}/${setCode}/${numPadded}/${quality}.webp`;
-}
-function parseImageCandidatesParam(imageCandidatesParam) {
-  if (!imageCandidatesParam) return [];
-  if (Array.isArray(imageCandidatesParam)) return imageCandidatesParam.map(String);
-  const raw = String(imageCandidatesParam);
-  try { const arr = JSON.parse(raw); return Array.isArray(arr) ? arr.map(String) : []; }
-  catch { return raw.split(",").map((s) => s.trim()).filter(Boolean); }
-}
-function buildImageCandidates({ image, id, setCode, number, era, imageCandidates }) {
-  const out = [];
-  const provided = parseImageCandidatesParam(imageCandidates);
-  out.push(...provided);
-  if (image && /^https?:\/\//i.test(image)) out.push(image.replace(/^http:\/\//i, "https://"));
-  const parsed = parseCardId(id || "");
-  const code = setCode || parsed.setCode;
-  const num = number || parsed.number;
-  const eraSafe = era || (code ? inferSetEra({ code }) : null);
-  const dHigh = tcgdexFromParts(code, num, eraSafe, "high");
-  const dLow = tcgdexFromParts(code, num, eraSafe, "low");
-  if (dHigh) out.push(dHigh);
-  if (dLow) out.push(dLow);
-  const pHires = pokemontcgFromParts(code, num, true);
-  const pStd = pokemontcgFromParts(code, num, false);
-  if (pHires) out.push(pHires);
-  if (pStd) out.push(pStd);
-  const seen = new Set();
-  return out.filter((u) => { const key = String(u || ""); if (!key || seen.has(key)) return false; seen.add(key); return true; });
-}
-
-/* ----------------------------------------------------------------------------------- */
 export default function CardDetailsScreen() {
   const router = useRouter();
   const toast = useToast();
   const params = useLocalSearchParams();
+  const cardId = param(params.id) || param(params.cardId);
+  const savedVariation = param(params.variation);
+  const hideActions = param(params.hideActions) === "1" || param(params.hideActions) === "true";
 
-  const routeId = params?.id ? String(params.id) : null;
+  const [load, setLoad] = useState({ card: null, loading: true, error: null });
+  const [attempt, setAttempt] = useState(0);
+  const [picked, setPicked] = useState(null); // the variant chosen on this screen
 
-  // Fallback from route params (supports prices/pricesJSON)
-  const fallback = useMemo(() => {
-    let prices = [];
-    try {
-      const raw =
-        typeof params.pricesJSON === "string"
-          ? params.pricesJSON
-          : typeof params.prices === "string"
-          ? params.prices
-          : typeof params.pricing === "string"
-          ? params.pricing
-          : "[]";
-      const parsed = JSON.parse(raw);
-      prices = Array.isArray(parsed) ? parsed : [];
-    } catch {}
-    return {
-      id: routeId || String(params.cardId || ""),
-      name: params.name ?? "",
-      number: params.number ?? "",
-      setNameParam: params.setName ?? "",
-      setCode: params.setCode ? String(params.setCode) : undefined,
-      era: params.era ? String(params.era) : undefined,
-      image: params.image ?? "",
-      imageCandidates: params.imageCandidates ?? undefined,
-      prices,
-    };
-  }, [params, routeId]);
+  useEffect(() => {
+    setPicked(null);
+    if (!cardId) {
+      setLoad({ card: null, loading: false, error: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setLoad({ card: null, loading: true, error: null });
+    fetchCard(cardId, { signal: controller.signal })
+      .then((card) => !controller.signal.aborted && setLoad({ card, loading: false, error: null }))
+      .catch((error) => !controller.signal.aborted && setLoad({ card: null, loading: false, error }));
+    return () => controller.abort();
+  }, [cardId, attempt]);
 
-  // Live card
-  const { data, loading, error } = useQuery(CARD_BY_ID, {
-    variables: { id: routeId ?? "" },
-    skip: !routeId,
-    fetchPolicy: "cache-first",
-  });
+  const card = load.card;
+  const rows = useMemo(() => priceRowsOf(card), [card]);
 
-  // Normalize card data (include nested set name/code if present)
-  const rawCard = data?.card ? data.card : { id: routeId, ...fallback };
+  const { keys, initial } = useMemo(() => {
+    if (!card) return { keys: [], initial: null };
+    const viewed = savedVariation
+      ? { ...card, variation: savedVariantKey({ ...card, variation: savedVariation }) ?? savedVariation }
+      : card;
+    const list = variationKeysFor(viewed, rows);
+    return { keys: list, initial: initialVariationFor(viewed, list, rows) };
+  }, [card, rows, savedVariation]);
 
-  const card = useMemo(() => {
-    const fromLatest = Array.isArray(rawCard?.latestPrices) ? rawCard.latestPrices : null;
-    const fromPrices = Array.isArray(rawCard?.prices) ? rawCard.prices : null;
-    const fromPricing = Array.isArray(rawCard?.pricing) ? rawCard.pricing : null;
-    const prices = fromPrices || fromLatest || fromPricing || fallback.prices || [];
+  const selected = picked && keys.includes(picked) ? picked : initial;
 
-    const nestedSetName =
-      (rawCard?.set && (rawCard.set.name || rawCard.set.setName)) || undefined;
-    const nestedSetCode =
-      (rawCard?.set && (rawCard.set.code || rawCard.set.setCode)) || undefined;
+  const row = card ? priceRowFor(rows, selected, card) : null;
+  const price = pickDisplayPrice(row);
+  const caption = card
+    ? priceCaptionFor({ price, provider: row?.provider, updatedRelative: relativeAge(row?.updatedAt) })
+    : null;
 
-    const setName = deriveSetLabel({
-      paramSetName: fallback.setNameParam,
-      serverSetName: rawCard?.setName,
-      nestedSetName,
-      nestedSetCode,
-      id: rawCard?.id ?? fallback.id,
-      setCode: rawCard?.setCode ?? fallback.setCode,
-    });
+  const plainImage = card?.images?.large || card?.images?.small || param(params.image) || null;
+  const image = (card && variantImageFor(card, selected)) || plainImage;
 
-    return {
-      ...rawCard,
-      prices,
-      setName,
-      setCode: rawCard?.setCode ?? fallback.setCode,
-      era: rawCard?.era ?? fallback.era,
-      number: rawCard?.number ?? fallback.number,
-      image: rawCard?.image ?? fallback.image,
-      imageCandidates: rawCard?.imageCandidates ?? fallback.imageCandidates,
-    };
-  }, [rawCard, fallback]);
+  const name = card?.name || param(params.name) || "Card Details";
+  const label = card ? formatVariationFor(card, selected) : "";
 
-  const resolvedCardId =
-    (card && card.id ? String(card.id) : null) ||
-    (routeId ? String(routeId) : null) ||
-    (params?.cardId ? String(params.cardId) : null);
-
-  // Pool candidates & prefer TCGdex
-  const imageCandidates = useMemo(
-    () => buildImageCandidates({
-      image: card?.image,
-      id: card?.id,
-      setCode: card?.setCode,
-      number: card?.number,
-      era: card?.era,
-      imageCandidates: card?.imageCandidates,
-    }),
-    [card?.image, card?.id, card?.setCode, card?.number, card?.era, card?.imageCandidates]
+  const { history, rollups, range, setRange, loading: historyLoading, error: historyError } = usePriceHistory(
+    card?.id ?? null,
+    selected,
   );
-  const primaryImage =
-    imageCandidates.find((u) => typeof u === "string" && u.includes("assets.tcgdex.net")) ||
-    imageCandidates[0] ||
-    null;
 
-  // Best priced variation
-  const price = useMemo(() => {
-    const utilRow = getBestPrice(card, { strategy: "recent" }) || null;
-    const useUtil = utilRow && hasAnyPriceValue(utilRow);
-    return useUtil ? utilRow : localBestPrice(card?.prices);
-  }, [card]);
+  const { addToCollection } = useCollectionWishlistActions();
+  const [addToWishlist] = useMutation(AddToWishlistDocument);
 
-  // Unified average price
-  const average = useMemo(() => {
-    if (!price) return null;
-    const m = pickMarketishValue(price);
-    return isNum(m) ? m : null;
-  }, [price]);
-
-  const activeVariant = canonicalVariant(price?.variation ?? "normal");
-
-  /* ------------------ History via hook ------------------ */
-  const { history, range, setRange } = usePriceHistory(resolvedCardId, activeVariant);
-
-  /* ------------------ Shared actions (parity with Collection tab) ------------------ */
-  const { addToCollection: addSharedToCollection, addToWishlist: addSharedToWishlist } =
-    useCollectionWishlistActions?.() || {};
-
-  const { data: meData } = useMeQuery({ fetchPolicy: "cache-first" });
-  const userId = meData?.me?.id ?? null;
-
-  // Fallback mutations if shared actions are not wired in this screen
-  const [addToCollectionMut] = useMutation(AddToCollectionDocument);
-  const [addToWishlistMut]  = useMutation(AddToWishlistDocument);
-
-  const handleAddToCollection = async () => {
-    if (!resolvedCardId) return toast.show("Missing card id", { type: "error" });
+  const save = async (where, run) => {
     try {
-      if (typeof addSharedToCollection === "function") {
-        await addSharedToCollection({ cardId: String(resolvedCardId), variation: String(activeVariant), quantity: 1 });
-      } else {
-        await addToCollectionMut({ variables: { cardId: String(resolvedCardId), variation: String(activeVariant), quantity: 1 } });
-      }
-      toast.show("Added to collection", { type: "success" });
+      const res = await run({ cardId: String(card.id), variation: canonicalVariantForBackend(selected) });
+      if (res?.errors?.length) throw new Error(res.errors[0].message);
+      toast.show(label === "Standard" ? `Added to ${where}` : `Added ${label} to ${where}`, { type: "success" });
     } catch (e) {
-      toast.show(e?.graphQLErrors?.[0]?.message || e?.message || "Failed to add to collection", { type: "error" });
+      toast.show(e?.graphQLErrors?.[0]?.message || e?.message || `Failed to add to ${where}`, { type: "error" });
     }
   };
-
-  const handleToggleWishlist = async () => {
-    if (!resolvedCardId) return toast.show("Missing card id", { type: "error" });
-    try {
-      if (typeof addSharedToWishlist === "function") {
-        await addSharedToWishlist({ cardId: String(resolvedCardId), variation: String(activeVariant) });
-      } else {
-        await addToWishlistMut({ variables: { cardId: String(resolvedCardId), variation: String(activeVariant) } });
-      }
-      toast.show("Updated wishlist", { type: "success" });
-    } catch (e) {
-      toast.show(e?.graphQLErrors?.[0]?.message || e?.message || "Failed to update wishlist", { type: "error" });
-    }
-  };
-
-  const hideActions =
-    params?.hideActions === "1" ||
-    params?.hideActions === 1 ||
-    params?.hideActions === true;
 
   const actionProps = hideActions
     ? {}
     : {
-        onAddToCollection: handleAddToCollection,
-        onToggleWishlist: handleToggleWishlist,
+        onAddToCollection: () => save("collection", (variables) => addToCollection({ ...variables, quantity: 1 })),
+        onToggleWishlist: () => save("wishlist", (variables) => addToWishlist({ variables })),
       };
-
-  if (__DEV__) {
-    // eslint-disable-next-line no-console
-    console.log("[CardDetails]", { chosenImage: primaryImage, id: card.id, setName: card.setName });
-  }
 
   return (
     <View style={styles.container}>
-      <CardHeader title={card?.name || "Card Details"} onBack={() => router.back()} />
+      <CardHeader title={name} onBack={() => router.back()} />
 
-      {loading && !data?.card ? (
+      {load.loading ? (
         <View style={styles.center}>
           <ActivityIndicator color={COLORS.accent} />
         </View>
-      ) : error && !data?.card ? (
+      ) : !card ? (
         <View style={styles.center}>
-          <Text style={{ color: COLORS.error }}>
-            {error.message || "Failed to load details"}
+          <Text style={{ color: load.error ? COLORS.error : COLORS.textMuted, textAlign: "center" }}>
+            {load.error ? load.error.message : "Card not found"}
           </Text>
+          {load.error ? (
+            <Pressable onPress={() => setAttempt((n) => n + 1)} style={styles.retry}>
+              <Text style={styles.retryText}>Try again</Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.content}>
-          <CardImageBlock
-            imageUri={primaryImage}
-            name={card.name}
-            cardId={card.id}
-            key={primaryImage || "noimg"}
-          />
+          <CardImageBlock imageUri={image} fallbackUri={plainImage} name={card.name} cardId={card.id} />
 
           <InfoCard
             name={card.name}
             number={card.number}
-            setName={card.setName}
-            average={isNum(average) ? average : null}
-            variationLabel={price?.variation ? String(price.variation).toUpperCase() : "—"}
+            setName={card.set?.name || param(params.setName) || String(card.setCode || "").toUpperCase()}
+            price={price}
+            caption={caption}
+            variants={keys.map((key) => ({ key, label: formatVariationFor(card, key) }))}
+            selected={selected}
+            onSelectVariant={setPicked}
             hideActions={hideActions}
             {...actionProps}
           />
 
           <PricingHistory
             history={history}
+            rollups={rollups}
             range={range}
             onChangeRange={setRange}
-            loading={loading}   // ← from the hook
-            error={error}       // ← from the hook
+            loading={historyLoading}
+            error={historyError}
           />
 
           <View style={{ height: 28 }} />
@@ -397,5 +166,7 @@ export default function CardDetailsScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.background },
   content: { padding: 12, paddingBottom: 24 },
-  center: { flex: 1, alignItems: "center", justifyContent: "center" },
+  center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 16 },
+  retry: { marginTop: 12, backgroundColor: COLORS.accent, borderRadius: 10, paddingHorizontal: 16, paddingVertical: 10 },
+  retryText: { color: "#fff", fontWeight: "800" },
 });

@@ -1,9 +1,7 @@
 // app/sets/[code].js
 
-import { useApolloClient, useQuery } from "@apollo/client"; // CHANGED: import client
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams } from "expo-router";
-import { parse } from "graphql";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -20,60 +18,28 @@ import CardImage from "../../components/common/CardImage";
 import SetPageHeader from "../../components/sets/SetPageHeader";
 import useSetOwned from "../../hooks/useSetOwned";
 import { COLORS } from "../../theme/colors";
-import inferSetEra from "../../utils/setEra.native";
+import { fetchSet, searchCards } from "../../utils/catalogApi";
+import { findCatalogSet, useCatalogSets } from "../../utils/catalogSets";
+import { naturalCompare } from "../../utils/collectionOrder";
+import { tilePriceLine } from "../../utils/variantPrices";
 
-/* ---------------- GraphQL (via parse → DocumentNode) ---------------- */
-
-const CARDSEARCH_SET = parse(`
-  query CardsearchSetMobile($code: String!) {
-    cardsearchSetByCode(code: $code) {
-      code
-      name
-      abbr
-      series
-      total
-    }
-  }
-`);
-
-const CARDSEARCH_SET_CARDS = parse(`
-  query CardsearchSetCardsMobile($input: CardSearchInput!) {
-    cardsearchSearchCards(input: $input) {
-      total
-      offset
-      limit
-      items {
-        cardId
-        number
-        name
-        rarity
-        images { small large }
-      }
-    }
-  }
-`);
-
-// Minimal list so we can recover a missing `abbr` for the current code
-const CARDSEARCH_SETS_MIN = parse(`
-  query CardsearchSetsMinMobile($limit: Int!, $offset: Int!) {
-    cardsearchSets(limit: $limit, offset: $offset) {
-      code
-      abbr
-    }
-  }
-`);
-
-/* ---------------- Utils ---------------- */
+// The gateway gives up to 1500 cards at once, more than any set has, so a set is loaded whole
+const CARD_LIMIT = 1500;
 
 function parseIntSafe(v) {
   const n = parseInt(v, 10);
   return Number.isFinite(n) ? n : 0;
 }
 
-function safeIdFromItem(it, setCode) {
-  if (it?.cardId) return String(it.cardId).toLowerCase();
-  if (it?.number) return `${String(setCode).toLowerCase()}-${String(it.number)}`.toLowerCase();
-  return `tmp-${Math.random().toString(36).slice(2)}`.toLowerCase();
+function toTile(card) {
+  return {
+    id: String(card.id),
+    number: card.number || "",
+    name: card.name || "",
+    rarity: card.rarity || null,
+    imageUrl: card.images?.large || card.images?.small || null,
+    priceLine: tilePriceLine(card),
+  };
 }
 
 /* ---------------- Card Tile ---------------- */
@@ -100,6 +66,9 @@ function CardTile({ card, owned }) {
         <Text style={styles.cardRarity} numberOfLines={1}>
           {card.rarity || "—"}
         </Text>
+        <Text style={styles.cardPrice} numberOfLines={2}>
+          {card.priceLine ?? "No price yet"}
+        </Text>
       </View>
     </View>
   );
@@ -108,198 +77,50 @@ function CardTile({ card, owned }) {
 /* ---------------- Screen ---------------- */
 
 export default function SetScreen() {
-  const apollo = useApolloClient(); // NEW
   const { code } = useLocalSearchParams();
   const setCode = String(code || "").trim();
 
-  // Base set metadata
-  const { data: setData, loading: loadingSet, error: setError } = useQuery(CARDSEARCH_SET, {
-    variables: { code: setCode },
-    skip: !setCode,
-  });
+  const [load, setLoad] = useState({ meta: null, cards: [], total: 0, loading: true, error: null });
+  const [attempt, setAttempt] = useState(0);
+  // The sets list fills in an abbreviation if the set itself could not be read
+  const { sets } = useCatalogSets(!!setCode);
 
-  // PAGINATION STATE
-  const PAGE_SIZE = 96;
-  const [cards, setCards] = useState([]); // unified list across pages (for grid)
-  const [total, setTotal] = useState(0);
-  const [offset, setOffset] = useState(0);
-  const [loadingMore, setLoadingMore] = useState(false);
-
-  // **ALL IDS** state (for accurate completion)
-  const [allIds, setAllIds] = useState(() => new Set()); // NEW
-  const idsPreloadingRef = useRef(false); // NEW
-  const unmountedRef = useRef(false); // NEW
-
-  // First page
-  const {
-    data: cardsData,
-  // loading: loadingCards,   // we’ll derive loading state by data presence
-    error: cardsError,
-    refetch: refetchCards,
-    networkStatus,
-  } = useQuery(CARDSEARCH_SET_CARDS, {
-    variables: { input: { set: setCode, limit: PAGE_SIZE, offset: 0 } },
-    skip: !setCode,
-    notifyOnNetworkStatusChange: true,
-  });
-
-  // Fallback source for abbr if the single-set query doesn't provide it
-  const { data: setsMinData } = useQuery(CARDSEARCH_SETS_MIN, {
-    variables: { limit: 500, offset: 0 },
-    skip: !setCode,
-    fetchPolicy: "cache-first",
-  });
-
-  // Seed from first page response
   useEffect(() => {
-    const page = cardsData?.cardsearchSearchCards;
-    if (!page) return;
-    const items = Array.isArray(page.items) ? page.items : [];
-    const mapped = items.map((it) => ({
-      id: safeIdFromItem(it, setCode),
-      number: it.number || "",
-      name: it.name || "",
-      rarity: it.rarity || null,
-      imageUrl: it.images?.large || it.images?.small || null,
-    }));
-    setCards(mapped);
-    setOffset(page.offset ?? 0);
-    // CHANGED: prefer set metadata total if present; otherwise fall back to page total
-    const metaTotal = parseIntSafe(setData?.cardsearchSetByCode?.total);
-    setTotal(metaTotal > 0 ? metaTotal : page.total ?? mapped.length);
-
-    // Seed allIds with first page ids
-    setAllIds((prev) => {
-      const next = new Set(prev);
-      for (const it of items) next.add(safeIdFromItem(it, setCode));
-      return next;
-    });
-  }, [cardsData, setCode, setData?.cardsearchSetByCode?.total]);
-
-  // Load more (pagination for grid only)
-  const loadMore = useCallback(async () => {
-    if (loadingMore) return;
-    if (cards.length >= total) return;
-    setLoadingMore(true);
-    try {
-      const nextOffset = offset + PAGE_SIZE;
-      const { data } = await refetchCards({ input: { set: setCode, limit: PAGE_SIZE, offset: nextOffset } });
-      const page = data?.cardsearchSearchCards;
-      const items = Array.isArray(page?.items) ? page.items : [];
-      const mapped = items.map((it) => ({
-        id: safeIdFromItem(it, setCode),
-        number: it.number || "",
-        name: it.name || "",
-        rarity: it.rarity || null,
-        imageUrl: it.images?.large || it.images?.small || null,
-      }));
-      // dedupe by id
-      const seen = new Set(cards.map((c) => c.id));
-      const merged = [...cards];
-      for (const c of mapped) {
-        if (!seen.has(c.id)) {
-          merged.push(c);
-          seen.add(c.id);
-        }
-      }
-      setCards(merged);
-      setOffset(page?.offset ?? nextOffset);
-      setTotal((t) => {
-        const metaTotal = parseIntSafe(setData?.cardsearchSetByCode?.total);
-        return metaTotal > 0 ? metaTotal : (page?.total ?? merged.length);
-      });
-
-      // also add to allIds
-      setAllIds((prev) => {
-        const nxt = new Set(prev);
-        for (const it of items) nxt.add(safeIdFromItem(it, setCode));
-        return nxt;
-      });
-    } catch {
-      // ignore
-    } finally {
-      setLoadingMore(false);
+    if (!setCode) {
+      setLoad({ meta: null, cards: [], total: 0, loading: false, error: null });
+      return undefined;
     }
-  }, [cards, total, loadingMore, offset, refetchCards, setCode, setData?.cardsearchSetByCode?.total]);
-
-  // NEW: Preload *ids only* for the rest of the pages to compute completion accurately.
-  useEffect(() => {
-    if (!setCode) return;
-    const metaTotal = parseIntSafe(setData?.cardsearchSetByCode?.total);
-    const expectedTotal = metaTotal > 0 ? metaTotal : total;
-    if (!expectedTotal) return;
-
-    // already have all ids
-    if (allIds.size >= expectedTotal) return;
-    if (idsPreloadingRef.current) return;
-    idsPreloadingRef.current = true;
-
-    (async () => {
-      try {
-        // Page through remaining offsets, but only record ids; use network-only to avoid mixing
-        const startOffset = PAGE_SIZE; // first page (0) already in state
-        for (let off = startOffset; off < expectedTotal; off += PAGE_SIZE) {
-          if (unmountedRef.current) return;
-          const { data } = await apollo.query({
-            query: CARDSEARCH_SET_CARDS,
-            variables: { input: { set: setCode, limit: PAGE_SIZE, offset: off } },
-            fetchPolicy: "network-only",
-          });
-          const page = data?.cardsearchSearchCards;
-          const items = Array.isArray(page?.items) ? page.items : [];
-          if (!items.length) break;
-
-          setAllIds((prev) => {
-            const next = new Set(prev);
-            for (const it of items) next.add(safeIdFromItem(it, setCode));
-            return next;
-          });
-
-          // Update total in case backend supplies it later
-          if (page?.total && !total) setTotal(page.total);
-          if (allIds.size + items.length >= expectedTotal) break;
-        }
-      } catch {
-        // ignore; completion will still work with partial preloads
-      } finally {
-        idsPreloadingRef.current = false;
-      }
-    })();
-  }, [apollo, setCode, setData?.cardsearchSetByCode?.total, total, allIds.size]);
-
-  useEffect(() => {
-    return () => {
-      unmountedRef.current = true;
-    };
-  }, []);
+    const controller = new AbortController();
+    setLoad({ meta: null, cards: [], total: 0, loading: true, error: null });
+    Promise.all([
+      fetchSet(setCode, { signal: controller.signal }),
+      searchCards({ set: setCode, limit: CARD_LIMIT, signal: controller.signal }),
+    ])
+      .then(([meta, page]) => {
+        if (controller.signal.aborted) return;
+        setLoad({ meta, cards: page.items.map(toTile), total: page.total ?? page.items.length, loading: false, error: null });
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setLoad({ meta: null, cards: [], total: 0, loading: false, error });
+      });
+    return () => controller.abort();
+  }, [setCode, attempt]);
 
   const set = useMemo(() => {
-    const s = setData?.cardsearchSetByCode;
-    if (!s) return null;
-
-    // Prefer abbr from the detail query, fallback to list lookup
-    let abbr = s.abbr ?? null;
-    if (!abbr && Array.isArray(setsMinData?.cardsearchSets)) {
-      const hit = setsMinData.cardsearchSets.find(
-        (x) => String(x?.code || "").toLowerCase() === String(setCode).toLowerCase()
-      );
-      if (hit?.abbr) abbr = hit.abbr;
-    }
-
-    // CHANGED: totalCards comes from metadata total (best) then page total (fallback)
-    const metaTotal = parseIntSafe(s.total);
-    const pageTotal = total || cards.length;
-
+    const listed = findCatalogSet(sets, setCode);
+    const meta = load.meta ?? listed;
+    if (!meta) return null;
+    const metaTotal = parseIntSafe(meta.total);
     return {
-      code: String(setCode).toLowerCase(),
-      name: s.name || String(setCode).toUpperCase(),
-      abbr,
-      series: s.series ?? null,
-      era: inferSetEra(s),
-      totalCards: metaTotal > 0 ? metaTotal : pageTotal,
-      cards, // grid uses paginated state
+      code: String(meta.code || setCode).toLowerCase(),
+      name: meta.name || setCode.toUpperCase(),
+      abbr: meta.abbr ?? listed?.abbr ?? null,
+      series: meta.series ?? null,
+      totalCards: metaTotal > 0 ? metaTotal : load.total || load.cards.length,
+      cards: load.cards,
     };
-  }, [setData, setsMinData, setCode, cards, total]);
+  }, [load, sets, setCode]);
 
   // Search / sort / rarity filters
   const [query, setQuery] = useState("");
@@ -361,30 +182,12 @@ export default function SetScreen() {
     []
   );
 
-  // ---------- Completion (ACCURATE) ----------
-  // Build a lightweight, ids-only "virtual set" just for useSetOwned so it can
-  // compute completedCount across the *full set*, even before the grid has paged in.
-  const setForCompletion = useMemo(() => {
-    if (!set) return undefined;
-    const idsArray = allIds.size
-      ? Array.from(allIds).map((id) => ({ id: String(id).toLowerCase() }))
-      : set.cards.map((c) => ({ id: String(c.id).toLowerCase() }));
-    return {
-      ...set,
-      cards: idsArray,
-      totalCards: set.totalCards, // ensure useSetOwned has the right denominator
-    };
-  }, [set, allIds]);
-
-  const { ownedSet, completedCount } = useSetOwned(setForCompletion);
+  // ---------- Completion ----------
+  const { ownedSet, completedCount } = useSetOwned(set ?? undefined);
 
   const rarityOptions = useMemo(() => {
     if (!set?.cards?.length) return [];
-    const getNum = (c) => {
-      const m = String(c?.number ?? "").match(/\d+/);
-      return m ? parseInt(m[0], 10) : Number.MAX_SAFE_INTEGER;
-    };
-    const sorted = [...set.cards].sort((a, b) => getNum(a) - getNum(b));
+    const sorted = [...set.cards].sort((a, b) => naturalCompare(a.number, b.number));
     const seen = new Set();
     const ordered = [];
     for (const c of sorted) {
@@ -425,18 +228,16 @@ export default function SetScreen() {
     }
 
     list.sort((a, b) => {
-      const aId = a.id || `${a.number}-${a.name}`;
-      const bId = b.id || `${b.number}-${b.name}`;
-      const aOwned = ownedSet.has(aId);
-      const bOwned = ownedSet.has(bId);
+      const aOwned = ownedSet.has(a.id.toLowerCase());
+      const bOwned = ownedSet.has(b.id.toLowerCase());
       switch (sort) {
         case "owned-first":
           if (aOwned !== bOwned) return aOwned ? -1 : 1;
-          return parseIntSafe(a.number) - parseIntSafe(b.number);
+          return naturalCompare(a.number, b.number);
         case "number-asc":
-          return parseIntSafe(a.number) - parseIntSafe(b.number);
+          return naturalCompare(a.number, b.number);
         case "number-desc":
-          return parseIntSafe(b.number) - parseIntSafe(a.number);
+          return naturalCompare(b.number, a.number);
         case "name-asc":
           return (a.name || "").localeCompare(b.name || "");
         case "name-desc":
@@ -453,11 +254,8 @@ export default function SetScreen() {
     return list;
   }, [set?.cards, query, selectedRarities, sort, ownedSet]);
 
-  const isInitialLoading =
-    loadingSet || (!cards.length && (networkStatus === 1 || networkStatus === 2)); // 1=loading, 2=setVariables
-
   /* ---------- Loading / Error ---------- */
-  if (isInitialLoading) {
+  if (load.loading) {
     return (
       <View style={[styles.screen, { alignItems: "center", justifyContent: "center" }]}>
         <ActivityIndicator />
@@ -465,22 +263,15 @@ export default function SetScreen() {
       </View>
     );
   }
-  if (setError) {
+  if (load.error) {
     return (
       <View style={[styles.screen, { padding: 12 }]}>
         <View style={[styles.card, { borderColor: "#b24848", backgroundColor: "#2a1d1d" }]}>
           <Text style={[styles.h2, { color: "#ffb0b0" }]}>Unable to load set</Text>
-          <Text style={{ color: COLORS.textMuted, marginTop: 6 }}>{String(setError.message)}</Text>
-        </View>
-      </View>
-    );
-  }
-  if (cardsError) {
-    return (
-      <View style={[styles.screen, { padding: 12 }]}>
-        <View style={[styles.card, { borderColor: "#b24848", backgroundColor: "#2a1d1d" }]}>
-          <Text style={[styles.h2, { color: "#ffb0b0" }]}>Unable to load cards</Text>
-          <Text style={{ color: COLORS.textMuted, marginTop: 6 }}>{String(cardsError.message)}</Text>
+          <Text style={{ color: COLORS.textMuted, marginTop: 6 }}>{String(load.error.message)}</Text>
+          <Pressable onPress={() => setAttempt((n) => n + 1)} style={[styles.applyBtn, { marginTop: 10 }]}>
+            <Text style={styles.applyText}>Try again</Text>
+          </Pressable>
         </View>
       </View>
     );
@@ -499,8 +290,8 @@ export default function SetScreen() {
       name={set.name}
       code={set.code}
       abbr={set.abbr}
-      completed={completedCount}                         // CHANGED: completed across ALL ids
-      total={set.totalCards ?? (allIds.size || set.cards.length)} // CHANGED: true set total
+      completed={completedCount}
+      total={set.totalCards}
     />
   );
 
@@ -573,9 +364,8 @@ export default function SetScreen() {
           </View>
 
           <Text style={styles.count}>
-            {/* CHANGED: always show full set total on the right */}
             Showing <Text style={styles.countStrong}>{filtered.length}</Text> of{" "}
-            <Text style={styles.countStrong}>{set.totalCards ?? (allIds.size || set.cards.length)}</Text> cards
+            <Text style={styles.countStrong}>{set.totalCards}</Text> cards
           </Text>
         </View>
       )}
@@ -583,7 +373,7 @@ export default function SetScreen() {
       {/* Grid */}
       <FlatList
         data={filtered}
-        keyExtractor={(c) => String(c.id).toLowerCase()} // CHANGED: stable key
+        keyExtractor={(c) => String(c.id).toLowerCase()}
         numColumns={2}
         columnWrapperStyle={{ gap: 10 }}
         contentContainerStyle={{ gap: 10, paddingBottom: 28 }}
@@ -594,15 +384,6 @@ export default function SetScreen() {
         onScroll={handleScroll}
         scrollEventThrottle={16}
         onMomentumScrollEnd={handleScroll}
-        onEndReachedThreshold={0.2}
-        onEndReached={loadMore} // keeps loading visual tiles
-        ListFooterComponent={
-          loadingMore ? (
-            <View style={{ paddingVertical: 16, alignItems: "center" }}>
-              <ActivityIndicator />
-            </View>
-          ) : null
-        }
       />
 
       {/* Filters modal (multi-select rarities + sort) */}
@@ -842,6 +623,7 @@ const styles = StyleSheet.create({
   cardName: { color: COLORS.text, fontWeight: "900", flexShrink: 1, marginRight: 8 },
   cardNum: { color: COLORS.textMuted, fontSize: 12 },
   cardRarity: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
+  cardPrice: { color: COLORS.text, fontSize: 11.5, marginTop: 4 },
 
   // More button
   moreBtn: {

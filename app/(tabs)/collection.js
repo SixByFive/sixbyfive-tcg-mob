@@ -1,29 +1,15 @@
 // app/(tabs)/collection.js
 //
-// UPDATED (2026-01-20):
-// - NEW: CompactSearchFiltersBar added to BOTH Collection + Wishlist tabs
-//   - Takes minimal space when closed (single 40px row)
-//   - Opens filters in a bottom-sheet modal
-// - NEW: Collection filters
-//   - Search (name / set / number)
-//   - Variation chips (Normal / Holo / Reverse)
-//   - Rarity chips (dynamic from your collection data)
-//   - Sort (Recent (default order) / Name / Set)
-// - NEW: Wishlist filters
-//   - Search (name / set / number)
-//   - Status chips (Hunting/Dream/Someday/Upgrade)
-//   - Variation chips
-//   - Sort (Recent updated / Name / Set / Price)
-// - CHANGE: Binder search query is now separate from Collection/Wishlist search state
-//   (TopControls query continues to power binder filtering only)
+// Binders, collection and wishlist. A card can be saved once per variant, so entries (not cards) are listed, each with
+// that variant's own picture, name and price. Collection order by default: newest set, card number, then finish.
 
+import { Ionicons } from "@expo/vector-icons";
 import { gql, useApolloClient, useMutation, useQuery } from "@apollo/client";
 import { useRouter } from "expo-router";
 import React, {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
 import {
@@ -54,24 +40,14 @@ import { filterBinders } from "../../utils/collectionFilters";
 // NEW: ultra-compact bar for search + filters
 import CompactSearchFiltersBar from "../../components/collection/CompactSearchFiltersBar";
 
-import {
-  CardByIdDocument,
-  MyBindersDocument,
-} from "../../graphql/documents";
+import { MyBindersDocument } from "../../graphql/documents";
 import { useMeQuery } from "../../hooks/useMeQuery";
 
 import { useCollectionWishlistActions } from "../../hooks/useCollectionWishlistActions";
-import { resolveSetNameForCardlike } from "../../utils/setNames";
-import {
-  buildImageCandidates,
-  forceHttps,
-  inferEraFromSetCode,
-  isAbs,
-  normalizeSetCode,
-  parseCardId,
-  pokemontcgFromParts,
-  tcgdexFromParts,
-} from "../../utils/cardImageHelpers";
+import useMissingCards from "../../hooks/useMissingCards";
+import { sameVariant } from "../../utils/cardVariations";
+import { bySetNumberFinish } from "../../utils/collectionOrder";
+import { ENTRY_CARD_FIELDS, entryItem } from "../../utils/entryItem";
 
 let MY_BINDERS_QUERY = MyBindersDocument;
 try {
@@ -85,24 +61,6 @@ try {
     );
 }
 
-/* ---------------- [CACHE] Apollo cache policies ---------------- */
-function ensureApolloPolicies(apollo) {
-  try {
-    apollo?.cache?.policies?.addTypePolicies?.({
-      CardsearchSet: { keyFields: ["code"] },
-      CardsearchCard: {
-        fields: {
-          set: {
-            merge(existing, incoming) {
-              return incoming ?? existing ?? null;
-            },
-          },
-        },
-      },
-    });
-  } catch (e) {}
-}
-
 /* ---------------- GraphQL (schema-safe core) ---------------- */
 const MY_COLLECTION_APP = gql`
   query MyCollectionApp {
@@ -114,24 +72,7 @@ const MY_COLLECTION_APP = gql`
       condition
       wishlist
       card {
-        id
-        name
-        number
-        setCode
-        rarity
-        images { small large }
-        set { code name }
-        latestPrices {
-          provider
-          currency
-          gbp
-          low
-          mid
-          high
-          market
-          variation
-          updatedAt
-        }
+        ${ENTRY_CARD_FIELDS}
         __typename
       }
       __typename
@@ -152,12 +93,7 @@ const MY_WISHLIST = gql`
         status
         updatedAt
         card {
-          id
-          name
-          number
-          setCode
-          images { small large }
-          set { code name }
+          ${ENTRY_CARD_FIELDS}
           __typename
         }
         __typename
@@ -170,8 +106,8 @@ const MY_WISHLIST = gql`
 /*  UPDATE_COLLECTION_ENTRY (inline — replaces stale tcg-binder version) */
 /* ------------------------------------------------------------------ */
 const UPDATE_COLLECTION_ENTRY = gql`
-  mutation UpdateCollectionEntry($cardId: String!, $quantity: Int, $condition: String, $variation: String) {
-    updateCollectionEntry(cardId: $cardId, quantity: $quantity, condition: $condition, variation: $variation) {
+  mutation UpdateCollectionEntry($cardId: String!, $quantity: Int, $condition: String, $variation: String, $newVariation: String) {
+    updateCollectionEntry(cardId: $cardId, quantity: $quantity, condition: $condition, variation: $variation, newVariation: $newVariation) {
       id
       cardId
       variation
@@ -215,27 +151,6 @@ const UPDATE_WISHLIST_ENTRY = gql`
   }
 `;
 
-/* ---------------- [PRICES] Primary schema queries ---------------- */
-const Q_CARD_cardsearchCardById = gql`
-  query CardById_cardsearch($id: ID!, $variant: String) {
-    cardsearchCard(id: $id, variant: $variant) {
-      id
-      latestPrices {
-        provider
-        currency
-        gbp
-        low
-        mid
-        high
-        market
-        variation
-        updatedAt
-      }
-    }
-  }
-`;
-
-
 /* ---------------- utils ---------------- */
 const debugLog = (...args) => {
   if (__DEV__) console.log("[CollectionTab]", ...args);
@@ -252,78 +167,6 @@ function extractGraphQLError(err) {
     .filter(Boolean)
     .join(" | ");
   return msg || err?.toString?.() || "Unknown GraphQL error";
-}
-
-/* ---------------- [PRICES] helpers ---------------- */
-function mapAppVariantToBackend(v) {
-  const raw = String(v || "")
-    .toLowerCase()
-    .trim();
-  if (!raw || raw === "normal" || raw === "base") return null; // omit
-  if (raw === "holo" || raw === "foil") return "holofoil";
-  if (raw === "reverse" || raw === "rev") return "reverse_holo";
-  if (raw === "reverse_holofoil") return "reverse_holo";
-  if (
-    [
-      "holofoil",
-      "reverse_holo",
-      "full_art",
-      "alt_art",
-      "illustration",
-      "gold",
-      "trainer_gallery",
-    ].includes(raw)
-  )
-    return raw;
-  return raw;
-}
-
-function normalizePrice(p) {
-  if (!p || typeof p !== "object") return p;
-  const source = p.source ?? p.provider ?? null;
-  const variant = p.variant ?? p.variation ?? null;
-  const lastUpdated = p.lastUpdated ?? p.updatedAt ?? null;
-  const hasCamel = Object.prototype.hasOwnProperty.call(p, "tcgPlayer");
-  const hasLower = Object.prototype.hasOwnProperty.call(p, "tcgplayer");
-  return {
-    ...p,
-    source,
-    variant,
-    lastUpdated,
-    tcgplayer: hasLower
-      ? p.tcgplayer
-      : hasCamel
-        ? p.tcgPlayer
-        : (p.tcgplayer ?? p.tcgPlayer ?? null),
-  };
-}
-
-function normalizePricesArray(arr) {
-  if (!Array.isArray(arr)) return [];
-  return arr.map(normalizePrice);
-}
-
-function normalizeFromPriceLatest(priceLatest) {
-  if (!priceLatest) return [];
-  return Array.isArray(priceLatest)
-    ? normalizePricesArray(priceLatest)
-    : [normalizePrice(priceLatest)];
-}
-
-function preferVariant(pricesArray, variation) {
-  if (!Array.isArray(pricesArray) || !pricesArray.length) return [];
-  const want = mapAppVariantToBackend(variation) ?? "normal";
-  const alias = new Set([want]);
-  if (want === "holofoil") alias.add("holo");
-  if (want === "reverse_holo") {
-    alias.add("reverse");
-    alias.add("reverse_holofoil");
-  }
-  const exact = pricesArray.filter((p) =>
-    alias.has(String(p?.variant ?? p?.variation ?? "").toLowerCase()),
-  );
-  if (exact.length) return exact;
-  return [pricesArray[0]];
 }
 
 function toArray(input) {
@@ -370,31 +213,6 @@ function bucketVariation(v) {
   return "normal";
 }
 
-// NEW: lightweight price extract (used for wishlist price sorting)
-function getAnyNumericPrice(item) {
-  const rows = []
-    .concat(Array.isArray(item?.prices) ? item.prices : [])
-    .concat(Array.isArray(item?.pricing) ? item.pricing : [])
-    .concat(
-      item?.priceLatest && !Array.isArray(item.priceLatest)
-        ? [item.priceLatest]
-        : [],
-    );
-
-  for (const p of rows) {
-    if (!p || typeof p !== "object") continue;
-    const gbp = Number.isFinite(p?.gbp) ? Number(p.gbp) : null;
-    if (gbp != null) return gbp;
-    const mid = Number.isFinite(p?.mid)
-      ? Number(p.mid)
-      : Number.isFinite(p?.market)
-        ? Number(p.market)
-        : null;
-    if (mid != null) return mid;
-  }
-  return null;
-}
-
 function safeLower(s) {
   return String(s || "").toLowerCase();
 }
@@ -428,10 +246,6 @@ export default function CollectionTab() {
   const toast = useToast();
   const apollo = useApolloClient();
 
-  useEffect(() => {
-    ensureApolloPolicies(apollo);
-  }, [apollo]);
-
   // CHANGED: default tab is now "all"
   const [segment, setSegment] = useState("all");
 
@@ -440,7 +254,7 @@ export default function CollectionTab() {
 
   // NEW: collection search/filters (compact bar)
   const [collectionQuery, setCollectionQuery] = useState("");
-  const [collectionSort, setCollectionSort] = useState("recent"); // recent|name|set
+  const [collectionSort, setCollectionSort] = useState("newest"); // newest|recent|name|set
   const [collectionVariations, setCollectionVariations] = useState([]); // ["normal","holo","reverse"]
   const [collectionRarities, setCollectionRarities] = useState([]); // dynamic rarities
 
@@ -467,25 +281,8 @@ export default function CollectionTab() {
     addToCollection,
   } = useCollectionWishlistActions();
 
-  const [cardsByIdMap, setCardsByIdMap] = useState(() => new Map());
-  const [hydrating, setHydrating] = useState(false);
-  const hydratedIdsRef = useRef(new Set());
-  const inFlightRef = useRef(false);
-
-  // [PRICES] price hydration state (collection)
-  const [collectionPricesById, setCollectionPricesById] = useState(
-    () => new Map(),
-  );
-  const collPriceHydratingRef = useRef(false);
-  const hydratedPriceIdsRef = useRef(new Set());
-
-  // [PRICES] wishlist price hydration state (separate cache)
-  const [wishlistPricesById, setWishlistPricesById] = useState(() => new Map());
-  const wishPriceHydratingRef = useRef(false);
-  const hydratedWishlistPriceIdsRef = useRef(new Set());
-
-  // keep a ref to wishlist meta so we can update UI instantly
-  const wishlistMetaRef = useRef(new Map());
+  // Wishlist edits shown before the server has answered, by entry id
+  const [wishlistEdits, setWishlistEdits] = useState({});
 
   const { data: meData } = useMeQuery({ fetchPolicy: "cache-first" });
   const userId = meData?.me?.id ?? null;
@@ -603,55 +400,28 @@ export default function CollectionTab() {
     });
   }, [collData]);
 
-  const collectionCards = useMemo(() => {
-    return myCollection
-      .map((entry) => {
-        const card = entry?.card ?? null;
-        const idKey = String(card?.id ?? entry?.cardId ?? "");
-        if (!idKey) return null;
-
-        const resolvedSetName = resolveSetNameForCardlike({
-          id: idKey,
-          setName: card?.setName,
-          set: card?.set,
-        });
-
-        const candidates = buildImageCandidates({
-          id: idKey,
-          image: card?.image,
-        });
-        const displayImage = candidates[0] || card?.image || "";
-
-        const hydrated = collectionPricesById.get(idKey);
-        const inlinePrices = Array.isArray(card?.latestPrices)
-          ? normalizePricesArray(card.latestPrices)
-          : [];
-        const prices = Array.isArray(hydrated) && hydrated.length ? hydrated : inlinePrices;
-        const priceLatest = prices[0] || null;
-        const pricing = prices;
-
-        return {
-          id: idKey,
-          name: card?.name ?? "Card",
-          number: card?.number,
-          image: displayImage,
-          rarity: card?.rarity,
-          setName: resolvedSetName,
-          prices,
-          pricing,
-          priceLatest,
-          _collection: {
-            entryId: entry.id,
-            quantity: entry.quantity,
-            variation: entry.variation ?? "normal",
-            condition: entry.condition ?? "near_mint",
-            wishlist: !!entry.wishlist,
-            cardId: idKey,
-          },
-        };
-      })
-      .filter(Boolean);
-  }, [myCollection, collectionPricesById]);
+  const missingCollectionCards = useMissingCards(myCollection);
+  const collectionCards = useMemo(
+    () =>
+      myCollection
+        .map((entry) => {
+          const item = entryItem(entry, entry?.card ?? missingCollectionCards.get(String(entry?.cardId)) ?? null);
+          if (!item) return null;
+          return {
+            ...item,
+            _collection: {
+              entryId: entry.id,
+              quantity: entry.quantity,
+              variation: entry.variation ?? "normal",
+              condition: entry.condition ?? "near_mint",
+              wishlist: !!entry.wishlist,
+              cardId: item.id,
+            },
+          };
+        })
+        .filter(Boolean),
+    [myCollection, missingCollectionCards],
+  );
 
   const collectionCardsCount = Array.isArray(collectionCards)
     ? collectionCards.length
@@ -664,210 +434,6 @@ export default function CollectionTab() {
       entries: collectionCardsCount,
     });
   }, [collLoading, collNS, collectionCardsCount]);
-
-  /* -------- [PRICES] background hydration with variant probing -------- */
-
-  // Catalog stores zero-padded set codes: sv01, sv02, swsh01, etc.
-  // Collection entries may use non-padded codes: sv1-001 → sv01-001
-  function normalizeCatalogId(id) {
-    return String(id).replace(
-      /^([a-z]+)(\d+)(-.+)$/i,
-      (_, era, num, rest) => `${era.toLowerCase()}${num.padStart(2, "0")}${rest}`,
-    );
-  }
-
-  const tryFetchPrices = useCallback(
-    async (id, variation) => {
-      const catalogId = normalizeCatalogId(id);
-      const mapped = mapAppVariantToBackend(variation);
-
-      const variantCandidates = [
-        null,
-        mapped,
-        "holo",
-        "holofoil",
-        "reverse",
-        "reverse_holo",
-        "reverse_holofoil",
-      ].filter((v, idx, arr) => arr.indexOf(v) === idx);
-
-      const runSchemaFirst = async (variantValue) => {
-        const baseVars =
-          variantValue == null
-            ? { id: catalogId }
-            : { id: catalogId, variant: String(variantValue) };
-
-        try {
-          const { data, errors } = await apollo.query({
-            query: Q_CARD_cardsearchCardById,
-            variables: baseVars,
-            fetchPolicy: "network-only",
-            errorPolicy: "all",
-          });
-          if (__DEV__ && errors?.length) {
-            console.warn("[CollectionTab] cardsearchCard gql errors", baseVars.id, errors.map(e => e.message));
-          }
-          const card = data?.cardsearchCard;
-          if (__DEV__ && !card) {
-            console.warn("[CollectionTab] cardsearchCard returned null for", baseVars.id);
-          }
-          const lp = Array.isArray(card?.latestPrices) ? card.latestPrices : [];
-          if (__DEV__ && card && !lp.length) {
-            console.warn("[CollectionTab] cardsearchCard has no latestPrices for", baseVars.id);
-          }
-          if (lp.length) {
-            const normalized = normalizePricesArray(lp);
-            const picked =
-              variantValue == null
-                ? normalized
-                : preferVariant(normalized, variantValue);
-            if (picked.length) return picked;
-          }
-        } catch (err) {
-          if (__DEV__) console.warn("[CollectionTab] cardsearchCard fetch error", baseVars.id, err?.message);
-        }
-
-        return [];
-      };
-
-      let result = await runSchemaFirst(null);
-      if (result.length) return result;
-
-      for (const v of variantCandidates.slice(1)) {
-        result = await runSchemaFirst(v);
-        if (result.length) return result;
-      }
-
-      // No prices found via the current gateway schema
-      return [];
-    },
-    [apollo],
-  );
-
-  const hydrateCollectionPrices = useCallback(
-    async (idsAndVariations) => {
-      if (collPriceHydratingRef.current) return;
-      const targets = (idsAndVariations || []).filter((t) => t && t.id);
-      if (!targets.length) return;
-
-      collPriceHydratingRef.current = true;
-      try {
-        for (const { id, variation } of targets) {
-          if (hydratedPriceIdsRef.current.has(id)) continue;
-          hydratedPriceIdsRef.current.add(id);
-
-          const picked = await tryFetchPrices(id, variation);
-
-          if (picked.length) {
-            if (__DEV__) {
-              const head = picked[0];
-              console.log("[CollectionTab] price hydrated", {
-                id,
-                variant: head?.variant ?? head?.variation ?? null,
-                provider: head?.provider ?? head?.source ?? null,
-                mid: head?.mid ?? head?.market ?? null,
-              });
-            }
-            setCollectionPricesById((prev) => {
-              const next = new Map(prev);
-              next.set(String(id), picked);
-              return next;
-            });
-          }
-        }
-      } finally {
-        collPriceHydratingRef.current = false;
-      }
-    },
-    [tryFetchPrices],
-  );
-
-  const hydrateWishlistPrices = useCallback(
-    async (idsAndVariations) => {
-      if (wishPriceHydratingRef.current) return;
-      const targets = (idsAndVariations || []).filter((t) => t && t.id);
-      if (!targets.length) return;
-
-      wishPriceHydratingRef.current = true;
-      try {
-        for (const { id, variation } of targets) {
-          if (hydratedWishlistPriceIdsRef.current.has(id)) continue;
-          hydratedWishlistPriceIdsRef.current.add(id);
-
-          const picked = await tryFetchPrices(id, variation);
-
-          if (picked.length) {
-            if (__DEV__) {
-              const head = picked[0];
-              console.log("[CollectionTab] wishlist price hydrated", {
-                id,
-                variant: head?.variant ?? head?.variation ?? null,
-                provider: head?.provider ?? head?.source ?? null,
-                mid: head?.mid ?? head?.market ?? null,
-              });
-            }
-            setWishlistPricesById((prev) => {
-              const next = new Map(prev);
-              next.set(String(id), picked);
-              return next;
-            });
-          }
-        }
-      } finally {
-        wishPriceHydratingRef.current = false;
-      }
-    },
-    [tryFetchPrices],
-  );
-
-  // Collection price hydration trigger
-  useEffect(() => {
-    if (!myCollection.length) return;
-    const pending = [];
-    for (const entry of myCollection) {
-      const idKey = String(entry?.card?.id ?? entry?.cardId ?? "");
-      if (!idKey) continue;
-      if (!collectionPricesById.has(idKey)) {
-        pending.push({ id: idKey, variation: entry?.variation ?? "normal" });
-      }
-    }
-    if (pending.length) {
-      debugLog("price hydrate pending", {
-        count: pending.length,
-        sample: pending.slice(0, 5).map((x) => x.id),
-      });
-      hydrateCollectionPrices(pending);
-    }
-  }, [myCollection, collectionPricesById, hydrateCollectionPrices]);
-
-  // Wishlist price hydration trigger
-  useEffect(() => {
-    if (segment !== "wishlist") return;
-    if (!wishlistRawList.length) return;
-
-    const pending = [];
-    for (const it of wishlistRawList) {
-      const node = it?.node ?? it;
-      const cid = node?.card?.id ?? node?.cardId ?? node?.id ?? null;
-      if (!cid) continue;
-
-      const idKey = String(cid);
-      if (wishlistPricesById.has(idKey)) continue;
-
-      const variation =
-        typeof node?.variation === "string" ? node.variation : "normal";
-
-      pending.push({ id: idKey, variation });
-    }
-
-    if (pending.length) {
-      debugLog("wishlist price hydrate pending", {
-        count: pending.length,
-        sample: pending.slice(0, 5).map((x) => x.id),
-      });
-      hydrateWishlistPrices(pending);
-    }
-  }, [segment, wishlistRawList, wishlistPricesById, hydrateWishlistPrices]);
 
   /* -------- derived: binders -------- */
   const rawBindersList = useMemo(() => {
@@ -1019,512 +585,74 @@ export default function CollectionTab() {
     binderQuery,
   ]);
 
-  /* -------- derived: wishlist meta map -------- */
-  const wishlistEntryMetaMap = useMemo(() => {
-    const metaMap = new Map();
+  /* -------- derived: wishlist -------- */
+  const wishlistEntries = useMemo(
+    () => wishlistRawList.map((it) => it?.node ?? it).filter(Boolean),
+    [wishlistRawList],
+  );
+  const missingWishlistCards = useMissingCards(wishlistEntries);
 
-    for (const it of wishlistRawList) {
-      const node = it?.node ?? it;
-      const card = node?.card ?? null;
-      const cid = card?.id ?? node?.cardId ?? node?.id ?? null;
-      if (!cid) continue;
-
-      const key = String(cid);
-
-      const qty =
-        typeof node?.quantity === "number" &&
-        Number.isFinite(node.quantity) &&
-        node.quantity > 0
-          ? Math.round(node.quantity)
-          : 1;
-
-      metaMap.set(key, {
-        entryId: node?.id ? String(node.id) : null,
-        cardId: String(node?.cardId ?? cid),
-        variation:
-          typeof node?.variation === "string" ? node.variation : "normal",
-        status: node?.status ?? null,
-        quantity: qty,
-        notes: typeof node?.notes === "string" ? node.notes : "",
-        updatedAt: node?.updatedAt ?? null,
-      });
-    }
-
-    wishlistMetaRef.current = metaMap;
-    return metaMap;
-  }, [wishlistRawList]);
-
-  const handleUpdateWishlistEntry = useCallback(
-    async ({ cardId, variation, status, quantity, notes }) => {
-      const cid = String(cardId || "").trim();
-      if (!cid) return { ok: false, error: "Missing cardId" };
-
-      const varNorm =
-        variation == null
-          ? null
-          : String(variation).trim().toLowerCase() === "normal"
-            ? "normal"
-            : String(variation).trim();
-
-      const safeQty =
-        typeof quantity === "number" &&
-        Number.isFinite(quantity) &&
-        quantity > 0
-          ? Math.round(quantity)
-          : (wishlistMetaRef.current.get(cid)?.quantity ?? 1);
-
-      const safeNotes =
-        typeof notes === "string"
-          ? notes
-          : (wishlistMetaRef.current.get(cid)?.notes ?? "");
-
-      const optimisticMeta = {
-        ...(wishlistMetaRef.current.get(cid) || {}),
-        cardId: cid,
-        variation:
-          varNorm ?? wishlistMetaRef.current.get(cid)?.variation ?? "normal",
-        status: status ?? null,
-        quantity: safeQty,
-        notes: safeNotes,
-        updatedAt: new Date().toISOString(),
-      };
-
-      wishlistMetaRef.current = new Map(wishlistMetaRef.current);
-      wishlistMetaRef.current.set(cid, optimisticMeta);
-
-      setCardsByIdMap((prev) => {
-        if (!prev.has(cid)) return prev;
-        const next = new Map(prev);
-        const existing = next.get(cid);
-        next.set(cid, {
-          ...existing,
-          _wishlist: { ...(existing?._wishlist || {}), ...optimisticMeta },
-        });
-        return next;
-      });
-
-      if (__DEV__) {
-        console.log("[CollectionTab] handleUpdateWishlistEntry", {
-          cardId: cid,
-          variation: varNorm,
-          status,
-          quantity: safeQty,
-          notes: safeNotes,
-        });
-      }
-
-      try {
-        const { data } = await updateWishlistEntryMutation({
-          variables: {
-            cardId: cid,
-            variation: varNorm,
-            status: status || null,
-            quantity: safeQty,
-            notes: safeNotes,
-          },
-        });
-
-        const updated = data?.updateWishlistEntry || null;
-
-        if (__DEV__) {
-          console.log("[CollectionTab] updateWishlistEntry ok", updated);
-        }
-
-        if (updated?.cardId) {
-          const key = String(updated.cardId);
-
-          const mergedMeta = {
-            ...(wishlistMetaRef.current.get(key) || {}),
-            entryId:
-              updated.id || wishlistMetaRef.current.get(key)?.entryId || null,
-            cardId: key,
-            variation:
-              updated.variation ??
-              wishlistMetaRef.current.get(key)?.variation ??
-              "normal",
-            status: updated.status ?? null,
-            quantity:
-              typeof updated.quantity === "number" &&
-              Number.isFinite(updated.quantity) &&
-              updated.quantity > 0
-                ? Math.round(updated.quantity)
-                : (wishlistMetaRef.current.get(key)?.quantity ?? 1),
-            notes:
-              typeof updated.notes === "string"
-                ? updated.notes
-                : (wishlistMetaRef.current.get(key)?.notes ?? ""),
-            updatedAt:
-              updated.updatedAt ??
-              wishlistMetaRef.current.get(key)?.updatedAt ??
-              null,
+  const wishlistDisplayItems = useMemo(
+    () =>
+      wishlistEntries
+        .map((node) => {
+          const item = entryItem(node, node.card ?? missingWishlistCards.get(String(node.cardId)) ?? null);
+          if (!item) return null;
+          const edit = wishlistEdits[node.id] ?? {};
+          return {
+            ...item,
+            _wishlist: {
+              entryId: node.id ? String(node.id) : null,
+              cardId: item.id,
+              variation: node.variation ?? "normal",
+              status: node.status ?? null,
+              quantity: node.quantity > 0 ? Math.round(node.quantity) : 1,
+              notes: typeof node.notes === "string" ? node.notes : "",
+              updatedAt: node.updatedAt ?? null,
+              ...edit,
+            },
           };
-
-          wishlistMetaRef.current = new Map(wishlistMetaRef.current);
-          wishlistMetaRef.current.set(key, mergedMeta);
-
-          setCardsByIdMap((prev) => {
-            if (!prev.has(key)) return prev;
-            const next = new Map(prev);
-            const existing = next.get(key);
-            next.set(key, {
-              ...existing,
-              _wishlist: { ...(existing?._wishlist || {}), ...mergedMeta },
-            });
-            return next;
-          });
-        }
-
-        try {
-          await refetchWishlist?.();
-        } catch {}
-
-        return { ok: true, updated };
-      } catch (err) {
-        if (__DEV__) {
-          console.warn(
-            "[CollectionTab] updateWishlistEntry failed",
-            extractGraphQLError(err),
-          );
-        }
-
-        try {
-          await refetchWishlist?.();
-        } catch {}
-
-        return { ok: false, error: err };
-      }
-    },
-    [updateWishlistEntryMutation, refetchWishlist],
+        })
+        .filter(Boolean),
+    [wishlistEntries, missingWishlistCards, wishlistEdits],
   );
 
-  const allWishlistIds = useMemo(() => {
-    const ids = new Set();
-    for (const it of wishlistRawList) {
-      const node = it?.node ?? it;
-      const hasCardObj = !!node?.card && !!node.card.id;
-      const cid = node?.cardId || node?.card?.id || node?.id || null;
-      if (cid && !hasCardObj) ids.add(String(cid));
-    }
-    return Array.from(ids);
-  }, [wishlistRawList]);
-
-  const pendingWishlistHydration = Array.isArray(allWishlistIds)
-    ? allWishlistIds.length
-    : 0;
-
-  useEffect(() => {
-    debugLog("wishlist query state", {
-      loading: wishlistLoading,
-      networkStatus: wishlistNS,
-      entries: wishlistRawCount,
-      hydrated: cardsByIdMap.size,
-      pendingIds: pendingWishlistHydration,
-    });
-  }, [
-    wishlistLoading,
-    wishlistNS,
-    wishlistRawCount,
-    cardsByIdMap.size,
-    pendingWishlistHydration,
-  ]);
-
-  const wishlistDisplayItems = useMemo(() => {
-    const list = [];
-
-    for (const it of wishlistRawList) {
-      const node = it?.node ?? it;
-      const inline = node?.card ?? null;
-      const cid = inline?.id ?? node?.cardId ?? node?.id ?? null;
-      if (!cid) continue;
-      const key = String(cid);
-
-      const fallbackQty =
-        typeof node?.quantity === "number" &&
-        Number.isFinite(node.quantity) &&
-        node.quantity > 0
-          ? Math.round(node.quantity)
-          : 1;
-
-      const meta = wishlistMetaRef.current.get(key) ||
-        wishlistEntryMetaMap.get(key) || {
-          entryId: node?.id ? String(node.id) : null,
-          cardId: String(node?.cardId ?? cid),
-          variation:
-            typeof node?.variation === "string" ? node.variation : "normal",
-          status: node?.status ?? null,
-          quantity: fallbackQty,
-          notes: typeof node?.notes === "string" ? node.notes : "",
-          updatedAt: node?.updatedAt ?? null,
-        };
-
-      const hydratedPrices = wishlistPricesById.get(key);
-      const prices = Array.isArray(hydratedPrices) ? hydratedPrices : [];
-      const pricing = prices;
-      const priceLatest = prices[0] || null;
-
-      const hydrated = cardsByIdMap.get(key);
-      if (hydrated) {
-        list.push({
-          ...hydrated,
-          prices,
-          pricing,
-          priceLatest,
-          _wishlist: { ...(hydrated?._wishlist || {}), ...meta },
+  const handleUpdateWishlistEntry = useCallback(
+    async ({ entryId, cardId, variation, status, quantity, notes }) => {
+      const cid = String(cardId || "").trim();
+      if (!cid) return { ok: false, error: "Missing cardId" };
+      const changes = {
+        status: status || null,
+        quantity: quantity > 0 ? Math.round(quantity) : 1,
+        notes: typeof notes === "string" ? notes : "",
+      };
+      setWishlistEdits((edits) => ({ ...edits, [entryId]: changes }));
+      try {
+        const { data } = await updateWishlistEntryMutation({
+          variables: { cardId: cid, variation: variation || "normal", ...changes },
         });
-        continue;
-      }
-
-      if (inline) {
-        const candidates = buildImageCandidates({
-          id: key,
-          image: inline?.image,
-        });
-        const displayImage = candidates[0] || inline?.image || "";
-        const setName = resolveSetNameForCardlike({
-          id: key,
-          setName: inline?.setName,
-          set: inline?.set,
-        });
-
-        list.push({
-          ...inline,
-          id: key,
-          image: displayImage,
-          setName,
-          prices,
-          pricing,
-          priceLatest,
-          _wishlist: { ...meta },
-        });
-        continue;
-      }
-
-      const setName = resolveSetNameForCardlike({ id: key });
-      const candidates = buildImageCandidates({ id: key, image: null });
-      const displayImage = candidates[0] || "";
-
-      list.push({
-        id: key,
-        name: "Card",
-        image: displayImage,
-        setName,
-        number: undefined,
-        prices,
-        pricing,
-        priceLatest,
-        _wishlist: { ...meta },
-      });
-    }
-
-    return list;
-  }, [wishlistRawList, cardsByIdMap, wishlistEntryMetaMap, wishlistPricesById]);
-
-  useEffect(() => {
-    setCardsByIdMap((prev) => {
-      const next = new Map();
-      let changed = false;
-
-      for (const it of wishlistRawList) {
-        const node = it?.node ?? it;
-        const card = node?.card ?? null;
-        const cid = card?.id ?? node?.cardId ?? node?.id ?? null;
-        if (!cid) continue;
-        const key = String(cid);
-
-        const metaFromRef = wishlistMetaRef.current.get(key);
-
-        const qty =
-          typeof node?.quantity === "number" &&
-          Number.isFinite(node.quantity) &&
-          node.quantity > 0
-            ? Math.round(node.quantity)
-            : 1;
-
-        const meta = metaFromRef ||
-          wishlistEntryMetaMap.get(key) || {
-            entryId: node?.id ? String(node.id) : null,
-            cardId: String(node?.cardId ?? cid),
-            variation:
-              typeof node?.variation === "string" ? node.variation : "normal",
-            status: node?.status ?? null,
-            quantity: qty,
-            notes: typeof node?.notes === "string" ? node.notes : "",
-            updatedAt: node?.updatedAt ?? null,
-          };
-
-        if (card) {
-          hydratedIdsRef.current.add(key);
-          const candidates = buildImageCandidates({
-            id: key,
-            image: card?.image,
-          });
-          const displayImage = candidates[0] || card?.image || "";
-          const setName = resolveSetNameForCardlike({
-            id: key,
-            setName: card?.setName,
-            set: card?.set,
-          });
-
-          const prevEntry = prev.get(key);
-          const enhanced = { ...card, image: displayImage, setName };
-
-          if (
-            prevEntry?.__sourceCard === card &&
-            JSON.stringify(prevEntry?._wishlist || {}) === JSON.stringify(meta)
-          ) {
-            next.set(key, prevEntry);
-          } else {
-            next.set(key, {
-              ...enhanced,
-              _wishlist: { ...meta },
-              __sourceCard: card,
-            });
-            changed = true;
-          }
-        } else if (prev.has(key)) {
-          const prevEntry = prev.get(key);
-          const prevMeta = prevEntry?._wishlist || {};
-          const same = JSON.stringify(prevMeta) === JSON.stringify(meta);
-
-          if (!same) {
-            next.set(key, {
-              ...prevEntry,
-              _wishlist: { ...prevMeta, ...meta },
-            });
-            changed = true;
-          } else {
-            next.set(key, prevEntry);
-          }
-        }
-      }
-
-      if (!changed) {
-        if (next.size !== prev.size) {
-          changed = true;
-        } else {
-          for (const [k, value] of next.entries()) {
-            if (prev.get(k) !== value) {
-              changed = true;
-              break;
-            }
-          }
-        }
-      }
-
-      if (changed) {
-        debugLog("wishlist map updated", {
-          total: next.size,
-          hydrated: hydratedIdsRef.current.size,
+        await refetchWishlist?.();
+        return { ok: true, updated: data?.updateWishlistEntry ?? null };
+      } catch (err) {
+        if (__DEV__) console.warn("[CollectionTab] updateWishlistEntry failed", extractGraphQLError(err));
+        toast.show(extractGraphQLError(err) || "Couldn't update your wishlist", { type: "error" });
+        return { ok: false, error: err };
+      } finally {
+        setWishlistEdits((edits) => {
+          const next = { ...edits };
+          delete next[entryId];
+          return next;
         });
       }
-
-      return changed ? next : prev;
-    });
-  }, [wishlistRawList, wishlistEntryMetaMap]);
-
-  /* -------- wishlist hydration (CardById only) -------- */
-  const hydrateMissingWishlistCards = useCallback(async () => {
-    if (inFlightRef.current) return;
-
-    const targets = allWishlistIds.filter(
-      (id) => !hydratedIdsRef.current.has(id) && !cardsByIdMap.has(id),
-    );
-
-    if (!targets.length) return;
-
-    inFlightRef.current = true;
-    setHydrating(true);
-    debugLog("wishlist hydrate start", { pending: targets.length });
-
-    try {
-      for (const id of targets) {
-        const fromRef = wishlistMetaRef.current.get(id);
-        const baseMeta = wishlistEntryMetaMap.get(id);
-
-        const meta = fromRef ||
-          baseMeta || {
-            entryId: null,
-            cardId: String(id),
-            variation: "normal",
-            status: null,
-            quantity: 1,
-            notes: "",
-            updatedAt: null,
-          };
-
-        try {
-          const { data } = await apollo.query({
-            query: CardByIdDocument,
-            variables: { id },
-            fetchPolicy: "network-only",
-          });
-
-          const card =
-            data?.card ??
-            data?.cardById ??
-            data?.Card ??
-            data?.cardsearchCardById ??
-            null;
-
-          if (card?.id) {
-            const candidates = buildImageCandidates({ id, image: card?.image });
-            const displayImage = candidates[0] || card?.image || "";
-            const setName = resolveSetNameForCardlike({
-              id,
-              setName: card?.setName,
-              set: card?.set,
-            });
-
-            hydratedIdsRef.current.add(id);
-            setCardsByIdMap((prev) => {
-              const next = new Map(prev);
-              next.set(id, {
-                ...card,
-                image: displayImage,
-                setName,
-                _wishlist: { ...meta },
-                __sourceCard: card,
-              });
-              return next;
-            });
-
-            debugLog("wishlist card hydrated", { id });
-          } else {
-            hydratedIdsRef.current.add(id);
-          }
-        } catch (err) {
-          if (__DEV__) {
-            console.warn("Failed to hydrate wishlist card", {
-              id,
-              message: extractGraphQLError(err),
-            });
-          }
-        }
-      }
-    } finally {
-      setHydrating(false);
-      inFlightRef.current = false;
-      debugLog("wishlist hydrate complete", {
-        hydrated: hydratedIdsRef.current.size,
-        mapSize: cardsByIdMap.size,
-      });
-    }
-  }, [allWishlistIds, apollo, cardsByIdMap, wishlistEntryMetaMap]);
-
-  useEffect(() => {
-    if (segment !== "wishlist") return;
-    hydrateMissingWishlistCards();
-  }, [segment, hydrateMissingWishlistCards]);
-
-  useEffect(() => {
-    debugLog("segment changed", { segment });
-  }, [segment]);
+    },
+    [updateWishlistEntryMutation, refetchWishlist, toast],
+  );
 
   /* -------- stats -------- */
   const stats = {
     cards: Array.isArray(collectionCards) ? collectionCards.length : 0,
     binders: filteredBindersCount,
-    wishlist: wishlistServerTotal || wishlistRawCount || cardsByIdMap.size,
+    wishlist: wishlistServerTotal || wishlistRawCount,
   };
 
   useEffect(() => {
@@ -1540,7 +668,7 @@ export default function CollectionTab() {
   }, [refetchCollection]);
 
   const mutateCollectionEntry = useCallback(
-    async (card, { quantity, condition }) => {
+    async (card, { quantity, condition, newVariation }) => {
       if (!card) throw new Error("Missing card");
       const cardId = card?.id ?? card?._collection?.cardId;
       if (!cardId) throw new Error("Missing card id");
@@ -1560,6 +688,7 @@ export default function CollectionTab() {
       const variables = { cardId: String(cardId), variation };
       if (normalizedQty != null) variables.quantity = normalizedQty;
       if (normalizedCondition) variables.condition = normalizedCondition;
+      if (newVariation && !sameVariant(newVariation, variation)) variables.newVariation = newVariation;
 
       await updateCollectionEntry({ variables });
       return { removed: false };
@@ -1581,6 +710,7 @@ export default function CollectionTab() {
         const result = await mutateCollectionEntry(card, {
           quantity: nextQuantity,
           condition: nextCondition,
+          newVariation: values.variation,
         });
         await refetchCollectionSafe();
         toast.show(
@@ -1683,13 +813,15 @@ export default function CollectionTab() {
       );
     }
 
-    if (collectionSort === "name") {
-      list = [...list].sort((a, b) =>
-        String(a?.name || "").localeCompare(String(b?.name || "")),
+    if (collectionSort === "newest") {
+      list = [...list].sort(bySetNumberFinish);
+    } else if (collectionSort === "name") {
+      list = [...list].sort(
+        (a, b) => String(a?.name || "").localeCompare(String(b?.name || "")) || bySetNumberFinish(a, b),
       );
     } else if (collectionSort === "set") {
-      list = [...list].sort((a, b) =>
-        String(a?.setName || "").localeCompare(String(b?.setName || "")),
+      list = [...list].sort(
+        (a, b) => String(a?.setName || "").localeCompare(String(b?.setName || "")) || bySetNumberFinish(a, b),
       );
     }
     // "recent" = keep server order
@@ -1745,8 +877,8 @@ export default function CollectionTab() {
       );
     } else if (wishlistSort === "price") {
       list = [...list].sort((a, b) => {
-        const pa = getAnyNumericPrice(a);
-        const pb = getAnyNumericPrice(b);
+        const pa = a.price;
+        const pb = b.price;
         if (pa == null && pb == null) return 0;
         if (pa == null) return 1;
         if (pb == null) return -1;
@@ -1797,16 +929,6 @@ export default function CollectionTab() {
         refetchWishlist?.(),
       ]);
 
-      hydratedIdsRef.current = new Set();
-      setCardsByIdMap(new Map());
-
-      setCollectionPricesById(new Map());
-      hydratedPriceIdsRef.current = new Set();
-
-      setWishlistPricesById(new Map());
-      hydratedWishlistPriceIdsRef.current = new Set();
-
-      wishlistMetaRef.current = new Map();
     } finally {
       setRefreshing(false);
       debugLog("pull-to-refresh complete");
@@ -1840,22 +962,6 @@ export default function CollectionTab() {
         return;
       }
       try {
-        setCardsByIdMap((prev) => {
-          const next = new Map(prev);
-          next.delete(cardId);
-          return next;
-        });
-
-        wishlistMetaRef.current = new Map(wishlistMetaRef.current);
-        wishlistMetaRef.current.delete(cardId);
-
-        setWishlistPricesById((prev) => {
-          if (!prev.has(cardId)) return prev;
-          const next = new Map(prev);
-          next.delete(cardId);
-          return next;
-        });
-
         await moveWishlistToCollection({ cardId, variation, quantity: 1 });
         evictWishlistEntryFromCache(item?._wishlist?.entryId);
         toast.show("Moved to collection", { type: "success" });
@@ -1870,24 +976,6 @@ export default function CollectionTab() {
   const handleRemoveFromWishlistLocal = useCallback(
     async (item) => {
       const cardId = item?.id ? String(item.id) : null;
-
-      if (cardId) {
-        setCardsByIdMap((prev) => {
-          const next = new Map(prev);
-          next.delete(cardId);
-          return next;
-        });
-
-        wishlistMetaRef.current = new Map(wishlistMetaRef.current);
-        wishlistMetaRef.current.delete(cardId);
-
-        setWishlistPricesById((prev) => {
-          if (!prev.has(cardId)) return prev;
-          const next = new Map(prev);
-          next.delete(cardId);
-          return next;
-        });
-      }
 
       try {
         await removeFromWishlist({
@@ -1904,8 +992,7 @@ export default function CollectionTab() {
     [removeFromWishlist, evictWishlistEntryFromCache, toast],
   );
 
-  const wishlistHasData =
-    wishlistServerTotal > 0 || wishlistRawCount > 0 || cardsByIdMap.size > 0;
+  const wishlistHasData = wishlistServerTotal > 0 || wishlistRawCount > 0;
 
   // NEW: count active filters for compact badges
   const collectionActiveFilterCount =
@@ -1915,7 +1002,21 @@ export default function CollectionTab() {
 
   return (
     <View style={styles.container}>
-      <PageHeader title="Collection" subtitle="Browse binders and cards" />
+      <PageHeader
+        title="Collection"
+        subtitle="Browse binders and cards"
+        right={
+          <Pressable
+            onPress={() => router.push("/scan")}
+            style={styles.scanButton}
+            accessibilityRole="button"
+            accessibilityLabel="Scan a card with the camera"
+          >
+            <Ionicons name="camera" size={16} color="#fff" />
+            <Text style={styles.scanButtonText}>Scan card</Text>
+          </Pressable>
+        }
+      />
 
       <TopControls
         stats={stats}
@@ -1979,7 +1080,7 @@ export default function CollectionTab() {
         <FlatList
           contentContainerStyle={styles.gridContent}
           data={filteredCollectionCards} // CHANGED: filtered/sorted list
-          keyExtractor={(item, idx) => (item?.id ? String(item.id) : `${idx}`)}
+          keyExtractor={(item) => item.key}
           numColumns={2}
           columnWrapperStyle={styles.column}
           refreshControl={
@@ -1997,6 +1098,7 @@ export default function CollectionTab() {
                 onChangeQuery={setCollectionQuery}
                 sortKey={collectionSort}
                 sortOptions={[
+                  { key: "newest", label: "Newest set" },
                   { key: "recent", label: "Recent" },
                   { key: "name", label: "Name" },
                   { key: "set", label: "Set" },
@@ -2028,67 +1130,47 @@ export default function CollectionTab() {
                 ]}
                 onClearAll={() => {
                   setCollectionQuery("");
-                  setCollectionSort("recent");
+                  setCollectionSort("newest");
                   setCollectionVariations([]);
                   setCollectionRarities([]);
                 }}
               />
             </View>
           }
-          renderItem={({ item }) => {
-            const normalizedPrices = Array.isArray(item?.prices)
-              ? item.prices
-              : Array.isArray(item?.pricing)
-                ? item.pricing
-                : [];
-
-            return (
-              <CollectionCardTile
-                item={{
-                  ...item,
-                  pricing: normalizedPrices,
-                  priceLatest: normalizedPrices[0] || null,
-                }}
-                isInCollection={true}
-                onView={() =>
-                  router.push({
-                    pathname: "/card/[id]",
-                    params: {
-                      id: String(item.id),
-                      name: item.name ?? "",
-                      setName: item.setName ?? "",
-                      number: String(item.number ?? ""),
-                      image: item.image ?? "",
-                      prices: JSON.stringify(normalizedPrices),
-                      hideActions: "1",
-                    },
-                  })
-                }
-                onEdit={() => setEditing(item)}
-                onRemove={() => {
-                  const qty = Number(item?._collection?.quantity ?? 1) || 1;
-                  if (qty > 1) setRemoving(item);
-                  else handleRemoveQuantity(item, 1);
-                }}
-              />
-            );
-          }}
+          renderItem={({ item }) => (
+            <CollectionCardTile
+              item={item}
+              isInCollection={true}
+              onView={() =>
+                router.push({
+                  pathname: "/card/[id]",
+                  params: {
+                    id: item.id,
+                    name: item.name ?? "",
+                    setName: item.setName ?? "",
+                    number: String(item.number ?? ""),
+                    image: item.image ?? "",
+                    variation: item.variation,
+                    hideActions: "1",
+                  },
+                })
+              }
+              onEdit={() => setEditing(item)}
+              onRemove={() => {
+                const qty = Number(item?._collection?.quantity ?? 1) || 1;
+                if (qty > 1) setRemoving(item);
+                else handleRemoveQuantity(item, 1);
+              }}
+            />
+          )}
           ListFooterComponent={<View style={{ height: 12 }} />}
         />
       ) : /* wishlist */ wishlistHasData ? (
         <>
-          {hydrating ? (
-            <View style={{ paddingVertical: 6, alignItems: "center" }}>
-              <ActivityIndicator color={COLORS.accent} />
-            </View>
-          ) : null}
-
           <FlatList
             contentContainerStyle={styles.gridContent}
             data={filteredWishlistItems} // CHANGED: filtered/sorted list
-            keyExtractor={(item, idx) =>
-              item?.id ? String(item.id) : `${idx}`
-            }
+            keyExtractor={(item) => item.key}
             numColumns={2}
             columnWrapperStyle={styles.column}
             refreshControl={
@@ -2147,44 +1229,27 @@ export default function CollectionTab() {
                 />
               </View>
             }
-            renderItem={({ item }) => {
-              const prices = Array.isArray(item?.prices)
-                ? item.prices
-                : Array.isArray(item?.pricing)
-                  ? item.pricing
-                  : [];
-
-              return (
-                <WishlistCardTile
-                  item={{
-                    ...item,
-                    prices,
-                    pricing: prices,
-                    priceLatest: prices[0] || null,
-                  }}
-                  onView={() =>
-                    router.push({
-                      pathname: "/card/[id]",
-                      params: {
-                        id: String(item.id),
-                        name: item.name ?? "",
-                        setName: item.setName ?? "",
-                        number: String(item.number ?? ""),
-                        image: item.image ?? "",
-                        prices: JSON.stringify(prices),
-                      },
-                    })
-                  }
-                  onMoveToCollection={() =>
-                    handleMoveWishlistItemToCollection(item)
-                  }
-                  onRemoveFromWishlist={() =>
-                    handleRemoveFromWishlistLocal(item)
-                  }
-                  onUpdateWishlistEntry={handleUpdateWishlistEntry}
-                />
-              );
-            }}
+            renderItem={({ item }) => (
+              <WishlistCardTile
+                item={item}
+                onView={() =>
+                  router.push({
+                    pathname: "/card/[id]",
+                    params: {
+                      id: item.id,
+                      name: item.name ?? "",
+                      setName: item.setName ?? "",
+                      number: String(item.number ?? ""),
+                      image: item.image ?? "",
+                      variation: item.variation,
+                    },
+                  })
+                }
+                onMoveToCollection={() => handleMoveWishlistItemToCollection(item)}
+                onRemoveFromWishlist={() => handleRemoveFromWishlistLocal(item)}
+                onUpdateWishlistEntry={handleUpdateWishlistEntry}
+              />
+            )}
             ListFooterComponent={<View style={{ height: 12 }} />}
           />
         </>
@@ -2213,6 +1278,7 @@ export default function CollectionTab() {
         visible={!!editing}
         onClose={() => setEditing(null)}
         card={editing}
+        siblings={editing ? collectionCards.filter((c) => c.id === editing.id && c.key !== editing.key) : []}
         saving={savingEdit}
         onSubmit={(vals) => handleEditSubmit(editing, vals)}
       />
@@ -2230,6 +1296,8 @@ export default function CollectionTab() {
 }
 
 const styles = StyleSheet.create({
+  scanButton: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, backgroundColor: COLORS.accent },
+  scanButtonText: { color: "#fff", fontWeight: "800" },
   container: { flex: 1, backgroundColor: COLORS.background },
   scrollContent: { paddingHorizontal: 12, paddingBottom: 24 },
   gridContent: { paddingHorizontal: 6, paddingBottom: 20 },

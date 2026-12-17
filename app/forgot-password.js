@@ -1,11 +1,8 @@
-import { useMutation } from "@apollo/client"; // NEW
 import React, { useMemo, useState } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import PageHeaderBackSimple from "../components/common/PageHeaderBackSimple";
 import { COLORS } from "../theme/colors";
-
-// CHANGED: import your existing generated document (adjust path if needed)
-import { RequestPasswordResetDocument } from "../graphql/documents";
+import { requestPasswordReset } from "../lib/authApi";
 
 export default function ForgotPassword() {
   const [email, setEmail] = useState("");
@@ -19,30 +16,15 @@ export default function ForgotPassword() {
     return e.length > 3 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
   }, [email]);
 
-  // NEW: wire up GraphQL mutation using your existing doc
-  const [requestReset] = useMutation(RequestPasswordResetDocument);
-
   const onSubmit = async () => {
     if (!emailValid || submitting) return;
     setSubmitting(true);
-    setErrorMsg(""); // NEW
+    setErrorMsg("");
     try {
-      // CHANGED: call your resolver
-      const { data } = await requestReset({ variables: { email: email.trim() } });
-
-      // Tolerate different API shapes: object w/ ok/message OR bare boolean
-      const payload = data?.requestPasswordReset;
-      const ok = payload?.ok === true || payload === true;
-
-      if (!ok) {
-        setErrorMsg(payload?.message || "We couldn't send a reset email right now. Please try again.");
-        setSent(false);
-        return;
-      }
-
+      await requestPasswordReset(email.trim()); // answers the same whether or not there is an account
       setSent(true);
     } catch (err) {
-      setErrorMsg(err?.message || "Network error. Please try again.");
+      setErrorMsg(err.message || "Network error. Please try again.");
       setSent(false);
     } finally {
       setSubmitting(false);

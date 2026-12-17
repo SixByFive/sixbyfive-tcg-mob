@@ -33,10 +33,10 @@ import {
   MyMarketListingsDocument,
   CreateBulkLotDocument,
 } from "../../graphql/documents";
+import { LISTING_CONDITIONS as CONDITIONS, listingConditionFor } from "../../utils/listingCondition";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const CONDITIONS = ["M", "NM", "LP", "MP", "HP", "DMG"];
 const PARCEL_SIZES = [
   { value: "LARGE_LETTER", label: "Large Letter" },
   { value: "SMALL_PARCEL",  label: "Small Parcel" },
@@ -144,7 +144,7 @@ function TrackedPicker({ collection, loading, selected, onChange }) {
         name:      entry.card?.name ?? entry.cardId,
         image:     entry.card?.images?.small ?? null,
         variant:   entry.variation ?? null,
-        condition: entry.condition ?? null,
+        condition: listingConditionFor(entry.condition),
         quantity:  1,
         max:       entry.quantity ?? 1,
       }]);

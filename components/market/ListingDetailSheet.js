@@ -17,19 +17,15 @@ import { COLORS } from "../../theme/colors";
 import CardImage from "../common/CardImage";
 import { CreateMarketOfferDocument, SellerReputationDocument } from "../../graphql/documents";
 import { getApiBase } from "../../utils/getApiBase";
+import { sameVariant } from "../../utils/cardVariations";
+import { formatVariation } from "../../utils/formatVariation";
 import SellerTierBadge from "./SellerTierBadge";
 import SellerReviewsSheet from "./SellerReviewsSheet";
 import ProposeTradeSheet from "./ProposeTradeSheet";
 import CheckoutSheet from "./CheckoutSheet";
 import ShareImageButton from "../common/ShareImageButton";
 import { listingShareImageUrl, listingPageUrl } from "../../utils/shareImages";
-
-const COND = {
-  NM: { color: "#10b981", label: "Near Mint" },
-  LP: { color: "#eab308", label: "Lightly Played" },
-  MP: { color: "#f97316", label: "Moderately Played" },
-  PL: { color: "#ef4444", label: "Played" },
-};
+import { CONDITION_INFO } from "../../utils/listingCondition";
 
 function fmt(amount, currency = "GBP") {
   try {
@@ -66,7 +62,7 @@ export default function ListingDetailSheet({ listing, visible, onClose }) {
   const isTradeOnly = listing.willTrade && (!listing.price || listing.price === 0);
   const price = Number(listing.price) || 0;
   const currency = listing.currency || "GBP";
-  const cond = COND[listing.condition] || null;
+  const cond = CONDITION_INFO[listing.condition] || null;
   const imageUrl = info.imageLarge || info.imageSmall || null;
   const proofImgSrc = listing.proofImageUrl ? `${getApiBase()}${listing.proofImageUrl}` : null;
   const verified = listing.moderationResult === "approved";
@@ -216,9 +212,9 @@ export default function ListingDetailSheet({ listing, visible, onClose }) {
                     </Text>
                   </View>
                 )}
-                {listing.variation && listing.variation !== "Standard" && (
+                {listing.variation && !sameVariant(listing.variation, "normal") && (
                   <View style={styles.badgeOutline}>
-                    <Text style={styles.badgeOutlineText}>{listing.variation}</Text>
+                    <Text style={styles.badgeOutlineText}>{formatVariation(listing.variation)}</Text>
                   </View>
                 )}
                 {verified && (

@@ -13,7 +13,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { gql, useApolloClient, useMutation } from "@apollo/client";
+import { useApolloClient, useMutation } from "@apollo/client";
 import { COLORS } from "../../theme/colors";
 import CardImage from "../common/CardImage";
 import {
@@ -22,22 +22,18 @@ import {
   CreateListingDocument,
   MyMarketListingsDocument,
 } from "../../graphql/documents";
+import { fetchCard } from "../../utils/catalogApi";
+import {
+  canonicalVariantForBackend,
+  entryPictureFor,
+  savedVariantKey,
+  variationKeysFor,
+} from "../../utils/cardVariations";
+import { entryItem } from "../../utils/entryItem";
+import { formatVariationFor } from "../../utils/formatVariation";
+import { priceRowsOf, variantPrice } from "../../utils/variantPrices";
+import { CONDITION_INFO, LISTING_CONDITIONS } from "../../utils/listingCondition";
 
-const Q_CATALOG_PRICE = gql`
-  query CreateListing_CatalogPrice($id: ID!) {
-    cardsearchCard(id: $id) {
-      id
-      latestPrices {
-        provider currency gbp low mid high market variation updatedAt
-      }
-    }
-  }
-`;
-
-const CONDITIONS = ["NM", "LP", "MP", "PL"];
-const COND_LABEL = { NM: "Near Mint", LP: "Lightly Played", MP: "Moderately Played", PL: "Played" };
-// Shown while catalog data is loading or when the card has no catalog record.
-const FALLBACK_VARIATIONS = ["Standard", "Reverse Holo", "Holo"];
 const PARCEL_SIZES = [
   { value: "LARGE_LETTER", label: "Large Letter", hint: "Up to 500g" },
   { value: "SMALL_PARCEL",  label: "Small Parcel",  hint: "Up to 1kg"  },
@@ -53,6 +49,12 @@ function isEmbargoed(releaseDate) {
   if (now >= embargoEnd) return null;
   const daysLeft = Math.ceil((embargoEnd - now) / (1000 * 60 * 60 * 24));
   return { endsAt: embargoEnd.toISOString().slice(0, 10), daysLeft };
+}
+
+/** The variant a collection entry is saved as, as the card's own key where it lists one. */
+function entryVariant(entry) {
+  const variation = entry?.variation ?? "normal";
+  return savedVariantKey({ variants: entry?.card?.variants, variation }) ?? variation;
 }
 
 function median(nums) {
@@ -76,7 +78,7 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
 
   // Form fields
   const [condition, setCondition] = useState("NM");
-  const [variation, setVariation] = useState("Standard");
+  const [variation, setVariation] = useState("normal");
   const [price, setPrice] = useState("");
   const [parcelSize, setParcelSize] = useState("LARGE_LETTER");
   const [labelPaidBy, setLabelPaidBy] = useState("seller");
@@ -88,8 +90,8 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
   const [suggestions, setSuggestions] = useState([]);
   const [loadingSugg, setLoadingSugg] = useState(false);
 
-  // Catalog price (cardsearch service)
-  const [catalogPrices, setCatalogPrices] = useState(null); // array of latestPrices rows
+  // The chosen card as the catalog has it now (variants and latest prices)
+  const [catalogCard, setCatalogCard] = useState(null);
 
   const [createListing, { loading: submitting }] = useMutation(CreateListingDocument, {
     refetchQueries: [{ query: MyMarketListingsDocument, variables: { limit: 40 } }],
@@ -104,7 +106,7 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
     setSelectedEntry(null);
     setSearch("");
     setCondition("NM");
-    setVariation("Standard");
+    setVariation("normal");
     setPrice("");
     setParcelSize("LARGE_LETTER");
     setLabelPaidBy("seller");
@@ -112,7 +114,7 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
     setWillTrade(false);
     setDescription("");
     setSuggestions([]);
-    setCatalogPrices(null);
+    setCatalogCard(null);
     setErr("");
     setLoadingColl(true);
     client.query({ query: MyCollectionForListingDocument, fetchPolicy: "network-only" })
@@ -142,17 +144,13 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
       .catch(() => {})
       .finally(() => setLoadingSugg(false));
 
-    // Catalog price (cardsearch service — best-effort, silent on miss)
-    client.query({
-      query: Q_CATALOG_PRICE,
-      variables: { id: cardId },
-      fetchPolicy: "network-only",
-    })
-      .then(({ data }) => {
-        const prices = data?.cardsearchCard?.latestPrices;
-        setCatalogPrices(Array.isArray(prices) && prices.length ? prices : null);
-      })
-      .catch(() => setCatalogPrices(null));
+    // Fresh catalog prices; the card that came with the entry stands in until they arrive
+    setCatalogCard(null);
+    const controller = new AbortController();
+    fetchCard(cardId, { signal: controller.signal })
+      .then((found) => setCatalogCard(found))
+      .catch(() => {});
+    return () => controller.abort();
   }, [selectedEntry?.cardId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const filtered = useMemo(() => {
@@ -167,11 +165,7 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
 
   function selectCard(entry) {
     setSelectedEntry(entry);
-    // Auto-set variation from rarity
-    const r = (entry.card?.rarity || "").toLowerCase();
-    if (r.includes("reverse")) setVariation("Reverse Holo");
-    else if (r.includes("holo")) setVariation("Holo");
-    else setVariation("Standard");
+    setVariation(entryVariant(entry));
     setStep("details");
   }
 
@@ -186,7 +180,7 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
             cardId: selectedEntry.cardId,
             title: card?.name || selectedEntry.cardId,
             condition,
-            variant: variation,
+            variant: canonicalVariantForBackend(variation) || "normal",
             price: priceNum,
             currency: "GBP",
             parcelSize,
@@ -204,43 +198,20 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
     }
   }
 
-  const card = selectedEntry?.card;
-  const imageUrl = card?.images?.large || card?.images?.small || null;
+  const card = catalogCard && catalogCard.id === selectedEntry?.cardId ? catalogCard : selectedEntry?.card;
+  const picture = card ? entryPictureFor({ ...card, variation }) : { src: "", fallback: null };
   const embargo = isEmbargoed(card?.set?.releaseDate);
 
   const low = suggestions.length ? Math.min(...suggestions) : null;
   const med = median(suggestions);
 
-  // Variations derived from catalog data — only pills with price records appear.
-  // Falls back to a short default list while loading or when the card is not in the catalog.
-  const availableVariations = useMemo(() => {
-    if (!catalogPrices) return FALLBACK_VARIATIONS;
-    const seen = new Set();
-    const vars = [];
-    for (const row of catalogPrices) {
-      const v = row?.variation;
-      if (v && !seen.has(v)) { seen.add(v); vars.push(v); }
-    }
-    return vars.length ? vars : FALLBACK_VARIATIONS;
-  }, [catalogPrices]);
+  // The card's variants, priced or not, and what the entry is saved as if the card lists nothing like it
+  const savedKey = selectedEntry ? entryVariant(selectedEntry) : null;
+  const variationKeys = variationKeysFor(card, priceRowsOf(card));
+  if (savedKey && !variationKeys.includes(savedKey)) variationKeys.push(savedKey);
 
-  // Snap the selected variation to the first available one if it's not in the list.
-  useEffect(() => {
-    if (!availableVariations.includes(variation)) {
-      setVariation(availableVariations[0]);
-    }
-  }, [availableVariations]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Catalog price for the currently selected variation (falls back to first row).
-  const catalogGbp = useMemo(() => {
-    if (!catalogPrices?.length) return null;
-    const match = catalogPrices.find(
-      (row) => row?.variation?.toLowerCase() === variation?.toLowerCase()
-    );
-    const row = match ?? catalogPrices[0];
-    const v = row?.gbp ?? row?.market ?? row?.mid ?? null;
-    return v != null && Number(v) > 0 ? Number(v) : null;
-  }, [catalogPrices, variation]);
+  // The chosen variant's own price; none is borrowed from another
+  const catalogGbp = card ? variantPrice(card, variation).price : null;
 
   return (
     <Modal
@@ -284,18 +255,26 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
               ) : (
                 filtered.map((entry, i) => {
                   const c = entry.card;
-                  const img = c?.images?.small;
+                  const item = entryItem(entry);
                   return (
                     <Pressable key={`${entry.cardId}-${i}`} onPress={() => selectCard(entry)} style={styles.pickRow}>
                       <View style={styles.pickThumb}>
-                        <CardImage uri={img} name={c?.name} cardId={entry.cardId} style={StyleSheet.absoluteFill} />
+                        <CardImage
+                          uri={item?.image}
+                          fallbackUri={item?.fallbackImage}
+                          name={c?.name}
+                          cardId={entry.cardId}
+                          style={StyleSheet.absoluteFill}
+                        />
                       </View>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.pickName} numberOfLines={1}>{c?.name || entry.cardId}</Text>
                         <Text style={styles.pickMeta} numberOfLines={1}>
                           {[c?.set?.name, c?.number ? `#${c.number}` : null, c?.rarity].filter(Boolean).join(" · ")}
                         </Text>
-                        <Text style={styles.pickQty}>×{entry.quantity} in collection</Text>
+                        <Text style={styles.pickQty}>
+                          {[item?.variantLabel, `×${entry.quantity} in collection`].filter(Boolean).join(" · ")}
+                        </Text>
                       </View>
                     </Pressable>
                   );
@@ -311,7 +290,13 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
             {/* Card preview */}
             <View style={styles.previewRow}>
               <View style={styles.previewThumb}>
-                <CardImage uri={imageUrl} name={card?.name} cardId={selectedEntry.cardId} style={styles.previewImg} />
+                <CardImage
+                  uri={picture.src}
+                  fallbackUri={picture.fallback}
+                  name={card?.name}
+                  cardId={selectedEntry.cardId}
+                  style={styles.previewImg}
+                />
               </View>
               <View style={{ flex: 1, gap: 3 }}>
                 <Text style={styles.previewName}>{card?.name || selectedEntry.cardId}</Text>
@@ -333,23 +318,25 @@ export default function CreateListingSheet({ visible, onClose, onCreated }) {
             {/* Condition */}
             <Text style={styles.fieldLabel}>Condition</Text>
             <View style={styles.chipRow}>
-              {CONDITIONS.map((c) => (
+              {LISTING_CONDITIONS.map((c) => (
                 <Pressable key={c} onPress={() => setCondition(c)}
                   style={[styles.chip, condition === c && styles.chipActive]}>
                   <Text style={[styles.chipText, condition === c && styles.chipTextActive]}>
-                    {c} · {COND_LABEL[c]}
+                    {c} · {CONDITION_INFO[c].label}
                   </Text>
                 </Pressable>
               ))}
             </View>
 
-            {/* Variation — pills come from catalog price data; only available variations appear */}
+            {/* Variation — the card's own variants */}
             <Text style={styles.fieldLabel}>Variation</Text>
             <View style={styles.chipRow}>
-              {availableVariations.map((v) => (
+              {variationKeys.map((v) => (
                 <Pressable key={v} onPress={() => setVariation(v)}
                   style={[styles.chip, variation === v && styles.chipActive]}>
-                  <Text style={[styles.chipText, variation === v && styles.chipTextActive]}>{v}</Text>
+                  <Text style={[styles.chipText, variation === v && styles.chipTextActive]}>
+                    {formatVariationFor(card, v)}
+                  </Text>
                 </Pressable>
               ))}
             </View>

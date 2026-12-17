@@ -1,6 +1,5 @@
 // app/auth.js
-import { useApolloClient, useMutation } from "@apollo/client";
-import { LoginDocument, RegisterDocument } from "../graphql/documents";
+import { useApolloClient } from "@apollo/client";
 import { router } from "expo-router";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -14,7 +13,8 @@ import {
   View,
 } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-aware-scroll-view";
-import { setToken, setRefreshToken } from "../lib/auth";
+import { completeTwoFactorLogin, login, register } from "../lib/authApi";
+import { storeSession } from "../lib/session";
 import { COLORS } from "../theme/colors";
 
 export default function Auth() {
@@ -28,6 +28,12 @@ export default function Auth() {
   const emailRef = useRef(null);
   const pwRef = useRef(null);
 
+  // set while an account with 2FA is waiting for its code
+  const [pendingToken, setPendingToken] = useState(null);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+
   const apolloClient = useApolloClient();
 
   // focus first field when screen mounts / mode changes
@@ -36,85 +42,59 @@ export default function Auth() {
     return () => clearTimeout(t);
   }, [mode]);
 
-  const [login, { loading: loggingIn, error: loginErr }] = useMutation(LoginDocument);
-  const [register, { loading: registering, error: regErr }] = useMutation(RegisterDocument);
-
-  const busy = loggingIn || registering;
-  const errMsg = loginErr?.message || regErr?.message;
+  const twoFactor = !!pendingToken;
 
   const canSubmit = useMemo(() => {
+    if (twoFactor) return code.trim().length === 6;
     if (mode === "login") return identifier.trim().length > 0 && pw.length > 0;
     return identifier.trim().length > 0 && email.trim().length > 0 && pw.length >= 8;
-  }, [mode, identifier, email, pw]);
+  }, [mode, identifier, email, pw, twoFactor, code]);
 
-  const performLogin = useCallback(
-    async (rawIdentifier, password, { silent = false } = {}) => {
-      const cleaned = String(rawIdentifier ?? "").trim();
-      if (!cleaned || !password) return null;
-      const variables = cleaned.includes("@")
-        ? { email: cleaned, password }
-        : { username: cleaned, password };
+  const enter = useCallback(
+    async (tokens) => {
+      await storeSession(tokens);
       try {
-        const { data } = await login({ variables });
-        const token        = data?.login?.token        ?? null;
-        const refreshToken = data?.login?.refreshToken ?? null;
-        if (token) {
-          await setToken(token);
-          if (refreshToken) await setRefreshToken(refreshToken);
-          try {
-            await apolloClient.clearStore();
-          } catch (storeErr) {
-            console.warn("Failed to clear Apollo store after login", storeErr);
-          }
-          router.replace("/home");
-        }
-        return token;
-      } catch (err) {
-        if (silent) {
-          console.warn("Silent login attempt failed", err);
-          return null;
-        }
-        throw err;
+        await apolloClient.clearStore();
+      } catch (storeErr) {
+        console.warn("Failed to clear Apollo store after login", storeErr);
       }
+      router.replace("/home");
     },
-    [apolloClient, login]
+    [apolloClient],
   );
+
+  const leaveTwoFactor = () => {
+    setPendingToken(null);
+    setCode("");
+    setPw("");
+    setErrMsg("");
+  };
+
+  const switchMode = () => {
+    setErrMsg("");
+    setMode(mode === "login" ? "register" : "login");
+  };
 
   const onSubmit = async () => {
     if (!canSubmit || busy) return;
+    setBusy(true);
+    setErrMsg("");
     try {
-      if (mode === "login") {
-        await performLogin(identifier, pw);
+      if (twoFactor) {
+        await enter(await completeTwoFactorLogin({ code, pendingToken }));
+      } else if (mode === "login") {
+        const result = await login({ identifier, password: pw });
+        if (result.requiresTwoFactor) setPendingToken(result.pendingToken);
+        else await enter(result);
       } else {
-        const cleanedUsername = identifier.trim();
-        const cleanedEmail = email.trim();
-        const password = pw;
-        const { data } = await register({
-          variables: { username: cleanedUsername, email: cleanedEmail, password },
-        });
-
-        if (data?.register?.user) {
-          try {
-            let token = null;
-            if (cleanedEmail) {
-              token = await performLogin(cleanedEmail, password, { silent: true });
-            }
-            if (!token) {
-              token = await performLogin(cleanedUsername, password, { silent: true });
-            }
-            if (token) {
-              return;
-            }
-          } catch (loginAfterRegisterError) {
-            console.warn("Auto-login after registration failed", loginAfterRegisterError);
-          }
-
-          setMode("login");
-          setIdentifier(cleanedUsername);
-        }
+        await enter(await register({ username: identifier.trim(), email: email.trim(), password: pw }));
       }
     } catch (e) {
-      // errors are already surfaced via Apollo error -> errMsg
+      // the wait for a code ran out: start again from the password
+      if (twoFactor && /session expired/i.test(e.message)) leaveTwoFactor();
+      setErrMsg(e.message || "Something went wrong. Please try again.");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -129,12 +109,36 @@ export default function Auth() {
         {/* Header */}
         <View style={styles.header}>
           <Image source={require("../assets/images/tcg-logo-white.png")} style={styles.logo} resizeMode="fill" />
-          <Text style={styles.title}>{mode === "login" ? "Welcome back" : "Create your account"}</Text>
-          <Text style={styles.subtitle}>Track your collection, build binders, and share your profile.</Text>
+          <Text style={styles.title}>
+            {twoFactor ? "Two-factor code" : mode === "login" ? "Welcome back" : "Create your account"}
+          </Text>
+          <Text style={styles.subtitle}>
+            {twoFactor
+              ? "Enter the 6-digit code from your authenticator app."
+              : "Track your collection, build binders, and share your profile."}
+          </Text>
         </View>
 
         {/* Card */}
         <View style={styles.card}>
+          {twoFactor ? (
+            <View style={styles.field}>
+              <Text style={styles.label}>Code</Text>
+              <TextInput
+                value={code}
+                onChangeText={(v) => setCode(v.replace(/\D/g, "").slice(0, 6))}
+                placeholder="123456"
+                placeholderTextColor={COLORS.textMuted}
+                keyboardType="number-pad"
+                textContentType="oneTimeCode"
+                autoFocus
+                style={styles.input}
+                returnKeyType="go"
+                onSubmitEditing={onSubmit}
+              />
+            </View>
+          ) : (
+            <>
           {/* Username / Email */}
           <View style={styles.field}>
             <Text style={styles.label}>{mode === "login" ? "Username or Email" : "Username"}</Text>
@@ -205,6 +209,9 @@ export default function Auth() {
             )}
           </View>
 
+            </>
+          )}
+
           {errMsg ? <Text style={styles.error}>{errMsg}</Text> : null}
 
           <Pressable
@@ -217,18 +224,28 @@ export default function Auth() {
             ]}
           >
             {busy ? <ActivityIndicator color="#fff" /> : (
-              <Text style={styles.ctaText}>{mode === "login" ? "Login" : "Create account"}</Text>
+              <Text style={styles.ctaText}>
+                {twoFactor ? "Verify" : mode === "login" ? "Login" : "Create account"}
+              </Text>
             )}
           </Pressable>
 
-          <View style={styles.switchRow}>
-            <Text style={styles.switchText}>
-              {mode === "login" ? "No account?" : "Already have an account?"}
-            </Text>
-            <Pressable onPress={() => setMode(mode === "login" ? "register" : "login")}>
-              <Text style={styles.switchLink}>{mode === "login" ? "Register" : "Login"}</Text>
-            </Pressable>
-          </View>
+          {twoFactor ? (
+            <View style={styles.switchRow}>
+              <Pressable onPress={leaveTwoFactor}>
+                <Text style={styles.switchLink}>Back to sign in</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={styles.switchRow}>
+              <Text style={styles.switchText}>
+                {mode === "login" ? "No account?" : "Already have an account?"}
+              </Text>
+              <Pressable onPress={switchMode}>
+                <Text style={styles.switchLink}>{mode === "login" ? "Register" : "Login"}</Text>
+              </Pressable>
+            </View>
+          )}
         </View>
 
         <Text style={styles.footer}>By continuing, you agree to the Terms and Privacy Policy.</Text>

@@ -1,7 +1,7 @@
 // components/alerts/PriceAlertsSheet.js
 // Manage price alerts — list, create, edit, toggle, delete.
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -19,23 +19,47 @@ import {
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useQuery, useMutation, useLazyQuery } from "@apollo/client";
+import { useQuery, useMutation } from "@apollo/client";
 import { COLORS } from "../../theme/colors";
 import {
   MyPriceAlertsDocument,
   UpsertPriceAlertDocument,
   DeletePriceAlertDocument,
   TogglePriceAlertDocument,
-  SearchCardsDocument,
 } from "../../graphql/documents";
+import useMissingCards from "../../hooks/useMissingCards";
+import { searchCards } from "../../utils/catalogApi";
+import {
+  canonicalVariantForBackend,
+  initialVariationFor,
+  savedVariantKey,
+  variationKeysFor,
+} from "../../utils/cardVariations";
+import { formatVariationFor } from "../../utils/formatVariation";
+import { formatGBP, priceRowsOf, variantPrice } from "../../utils/variantPrices";
 
-const CONDITIONS = [
-  "Near Mint",
-  "Lightly Played",
-  "Moderately Played",
-  "Heavily Played",
-  "Damaged",
+// What the price alert job checks. (It also stores percentage alerts, but does not check them yet, so none are offered.)
+const DIRECTIONS = [
+  { value: "below", label: "At or below" },
+  { value: "above", label: "At or above" },
 ];
+
+const isChecked = (condition) => DIRECTIONS.some((d) => d.value === (condition ?? "below"));
+const isPercent = (condition) => String(condition ?? "").startsWith("pct_");
+
+function thresholdText(alert) {
+  if (isPercent(alert.condition)) {
+    return `${alert.condition === "pct_up" ? "Up" : "Down"} ${Number(alert.value)}% in ${alert.windowHours}h`;
+  }
+  const label = DIRECTIONS.find((d) => d.value === alert.condition)?.label ?? "At or below";
+  return `${label} ${formatGBP(Number(alert.value))}`;
+}
+
+/** The variant an alert names, as the card calls it. */
+function variantText(card, variation) {
+  if (!variation) return "";
+  return formatVariationFor(card, savedVariantKey({ ...card, variation }) ?? variation);
+}
 
 function timeAgo(dateStr) {
   if (!dateStr) return "";
@@ -51,9 +75,8 @@ function timeAgo(dateStr) {
 
 const EMPTY_FORM = {
   value: "",
-  condition: "",
+  condition: "below",
   variation: "",
-  windowHours: "24",
   cooldownHours: "12",
   isActive: true,
 };
@@ -69,7 +92,7 @@ export default function PriceAlertsSheet({ visible, onClose }) {
 
   // Card picker (create phase)
   const [cardSearch, setCardSearch] = useState("");
-  const [selectedCard, setSelectedCard] = useState(null); // { id, name }
+  const [selectedCard, setSelectedCard] = useState(null); // { id, name, card }
 
   // Form values (shared create/edit)
   const [form, setForm] = useState(EMPTY_FORM);
@@ -82,15 +105,52 @@ export default function PriceAlertsSheet({ visible, onClose }) {
     skip: !visible,
   });
 
-  const [searchCards, { data: searchData, loading: searchLoading }] =
-    useLazyQuery(SearchCardsDocument);
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchLoading, setSearchLoading] = useState(false);
 
   const [upsertAlert] = useMutation(UpsertPriceAlertDocument);
   const [deleteAlert] = useMutation(DeletePriceAlertDocument);
   const [toggleAlert] = useMutation(TogglePriceAlertDocument);
 
   const alerts = data?.myPriceAlerts ?? [];
-  const searchResults = searchData?.searchCards?.items ?? [];
+  const alertCards = useMissingCards(alerts); // alerts name cards by id only
+
+  useEffect(() => {
+    const query = cardSearch.trim();
+    if (phase !== "create" || selectedCard || query.length < 2) {
+      setSearchResults([]);
+      setSearchLoading(false);
+      return undefined;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setSearchLoading(true);
+      try {
+        const page = await searchCards({ name: query, limit: 8, signal: controller.signal });
+        setSearchResults(page.items);
+      } catch {
+        if (!controller.signal.aborted) setSearchResults([]);
+      } finally {
+        if (!controller.signal.aborted) setSearchLoading(false);
+      }
+    }, 300);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [cardSearch, selectedCard, phase]);
+
+  const pickedCard = selectedCard?.card ?? alertCards.get(String(selectedCard?.id)) ?? null;
+  const variantKeys = pickedCard ? variationKeysFor(pickedCard, priceRowsOf(pickedCard)) : [];
+  const currentPrice = pickedCard ? variantPrice(pickedCard, form.variation || "normal").price : null;
+
+  function pickCard(card) {
+    const rows = priceRowsOf(card);
+    const keys = variationKeysFor(card, rows);
+    setSelectedCard({ id: card.id, name: card.name, card });
+    setCardSearch(card.name);
+    setForm((f) => ({ ...f, variation: initialVariationFor(null, keys, rows) ?? "normal" }));
+  }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -111,14 +171,12 @@ export default function PriceAlertsSheet({ visible, onClose }) {
   function openEdit(alert) {
     resetForm();
     setEditingId(alert.id);
-    // Show cardId as name placeholder for edit (no card name cached)
-    setSelectedCard({ id: alert.cardId, name: alert.cardId });
-    setCardSearch(alert.cardId);
+    setSelectedCard({ id: alert.cardId, name: alertCards.get(String(alert.cardId))?.name ?? alert.cardId });
     setForm({
-      value: String(alert.value ?? ""),
-      condition: alert.condition ?? "",
-      variation: alert.variation ?? "",
-      windowHours: String(alert.windowHours ?? "24"),
+      // a percentage is not a price, and the form only makes price alerts: ask for the figure again
+      value: isPercent(alert.condition) ? "" : String(alert.value ?? ""),
+      condition: isChecked(alert.condition) ? alert.condition ?? "below" : "below",
+      variation: alert.variation ?? "normal",
       cooldownHours: String(alert.cooldownHours ?? "12"),
       isActive: alert.isActive,
     });
@@ -155,13 +213,13 @@ export default function PriceAlertsSheet({ visible, onClose }) {
       await upsertAlert({
         variables: {
           input: {
-            ...(editingId ? { id: editingId } : {}),
-            cardId: selectedCard.id,
-            condition: form.condition || undefined,
-            variation: form.variation || undefined,
+            // an alert keeps its card and variant; saving a new one for the same pair replaces it
+            ...(editingId
+              ? { id: editingId }
+              : { cardId: selectedCard.id, variation: canonicalVariantForBackend(form.variation) || "normal" }),
+            condition: form.condition,
             currency: "GBP",
             value,
-            windowHours: parseInt(form.windowHours, 10) || 24,
             cooldownHours: parseInt(form.cooldownHours, 10) || 12,
             isActive: form.isActive,
           },
@@ -257,7 +315,7 @@ export default function PriceAlertsSheet({ visible, onClose }) {
                 <Text style={styles.emptyIcon}>🔔</Text>
                 <Text style={styles.emptyTitle}>No price alerts</Text>
                 <Text style={styles.emptyBody}>
-                  Get notified when a card drops to your target price.
+                  Get notified when a card reaches your target price.
                 </Text>
               </View>
             ) : (
@@ -282,17 +340,15 @@ export default function PriceAlertsSheet({ visible, onClose }) {
                     {/* Info */}
                     <View style={{ flex: 1 }}>
                       <Text style={styles.alertCardId} numberOfLines={2}>
-                        {a.cardId}
+                        {alertCards.get(String(a.cardId))?.name ?? a.cardId}
                       </Text>
-                      <Text style={styles.alertPrice}>
-                        Under £{Number(a.value).toFixed(2)}
-                      </Text>
+                      <Text style={styles.alertPrice}>{thresholdText(a)}</Text>
                       <Text style={styles.alertMeta}>
-                        {[a.condition, a.variation]
-                          .filter(Boolean)
-                          .join(" · ") || "Any condition"}
-                        {" · "}check every {a.windowHours}h
+                        {[variantText(alertCards.get(String(a.cardId)), a.variation), a.cardId].filter(Boolean).join(" · ")}
                       </Text>
+                      {!isChecked(a.condition) ? (
+                        <Text style={styles.alertFired}>Not being checked. Edit and save it to fix.</Text>
+                      ) : null}
                       {a.lastFiredAt ? (
                         <Text style={styles.alertFired}>
                           Last fired: {timeAgo(a.lastFiredAt)}
@@ -356,11 +412,6 @@ export default function PriceAlertsSheet({ visible, onClose }) {
                     onChangeText={(v) => {
                       setCardSearch(v);
                       setSelectedCard(null);
-                      if (v.length >= 2) {
-                        searchCards({
-                          variables: { input: { query: v, limit: 8 } },
-                        });
-                      }
                     }}
                     placeholder="Search card name…"
                     placeholderTextColor={COLORS.textMuted}
@@ -381,18 +432,12 @@ export default function PriceAlertsSheet({ visible, onClose }) {
                       {searchResults.map((c) => (
                         <Pressable
                           key={c.id}
-                          onPress={() => {
-                            setSelectedCard({
-                              id: c.cardId ?? c.id,
-                              name: c.name,
-                            });
-                            setCardSearch(c.name);
-                          }}
+                          onPress={() => pickCard(c)}
                           style={styles.searchRow}
                         >
                           <Text style={styles.searchRowName}>{c.name}</Text>
                           <Text style={styles.searchRowSet}>
-                            {c.set?.name ?? c.setCode ?? ""}
+                            {[c.set?.name ?? c.setCode, c.number ? `#${c.number}` : ""].filter(Boolean).join(" ")}
                           </Text>
                         </Pressable>
                       ))}
@@ -415,8 +460,28 @@ export default function PriceAlertsSheet({ visible, onClose }) {
                   <Text style={styles.sectionTitle}>Card</Text>
                   <View style={styles.lockedRow}>
                     <Text style={styles.lockedText} numberOfLines={2}>
-                      {selectedCard?.name ?? editingId}
+                      {[selectedCard?.name ?? editingId, variantText(pickedCard, form.variation)].filter(Boolean).join(" · ")}
                     </Text>
+                  </View>
+                </View>
+              )}
+
+              {/* ── Variant (create only: an alert keeps its own) ─────── */}
+              {phase === "create" && variantKeys.length > 1 && (
+                <View style={styles.section}>
+                  <Text style={styles.sectionTitle}>Variant</Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {variantKeys.map((key) => (
+                      <Pressable
+                        key={key}
+                        onPress={() => setForm((f) => ({ ...f, variation: key }))}
+                        style={[styles.chip, form.variation === key && styles.chipActive]}
+                      >
+                        <Text style={[styles.chipText, form.variation === key && styles.chipTextActive]}>
+                          {formatVariationFor(pickedCard, key)}
+                        </Text>
+                      </Pressable>
+                    ))}
                   </View>
                 </View>
               )}
@@ -425,8 +490,23 @@ export default function PriceAlertsSheet({ visible, onClose }) {
               <View style={styles.section}>
                 <Text style={styles.sectionTitle}>Price threshold</Text>
                 <Text style={styles.sectionHint}>
-                  Alert when any listing drops below this price
+                  {currentPrice != null
+                    ? `Checked against the market price, now ${formatGBP(currentPrice)}`
+                    : "Checked against the card's market price"}
                 </Text>
+                <View style={{ flexDirection: "row", gap: 8, marginBottom: 8 }}>
+                  {DIRECTIONS.map((d) => (
+                    <Pressable
+                      key={d.value}
+                      onPress={() => setForm((f) => ({ ...f, condition: d.value }))}
+                      style={[styles.chip, form.condition === d.value && styles.chipActive]}
+                    >
+                      <Text style={[styles.chipText, form.condition === d.value && styles.chipTextActive]}>
+                        {d.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
                 <View style={styles.priceRow}>
                   <Text style={styles.currencySymbol}>£</Text>
                   <TextInput
@@ -442,75 +522,13 @@ export default function PriceAlertsSheet({ visible, onClose }) {
                 </View>
               </View>
 
-              {/* ── Condition ─────────────────────────────────────────── */}
-              <View style={styles.section}>
-                <Text style={styles.sectionTitle}>Condition (optional)</Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ flexDirection: "row", gap: 8 }}
-                >
-                  <Pressable
-                    onPress={() => setForm((f) => ({ ...f, condition: "" }))}
-                    style={[
-                      styles.chip,
-                      !form.condition && styles.chipActive,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.chipText,
-                        !form.condition && styles.chipTextActive,
-                      ]}
-                    >
-                      Any
-                    </Text>
-                  </Pressable>
-                  {CONDITIONS.map((c) => (
-                    <Pressable
-                      key={c}
-                      onPress={() => setForm((f) => ({ ...f, condition: c }))}
-                      style={[
-                        styles.chip,
-                        form.condition === c && styles.chipActive,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.chipText,
-                          form.condition === c && styles.chipTextActive,
-                        ]}
-                      >
-                        {c}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </ScrollView>
-              </View>
-
               {/* ── Settings ──────────────────────────────────────────── */}
               <View style={styles.section}>
                 <Text style={styles.sectionTitle}>Settings</Text>
 
                 <View style={{ flexDirection: "row", gap: 12 }}>
                   <View style={{ flex: 1, gap: 4 }}>
-                    <Text style={styles.fieldLabel}>Check window (hrs)</Text>
-                    <TextInput
-                      style={styles.input}
-                      value={form.windowHours}
-                      onChangeText={(v) =>
-                        setForm((f) => ({
-                          ...f,
-                          windowHours: v.replace(/\D/g, ""),
-                        }))
-                      }
-                      placeholder="24"
-                      placeholderTextColor={COLORS.textMuted}
-                      keyboardType="number-pad"
-                    />
-                  </View>
-                  <View style={{ flex: 1, gap: 4 }}>
-                    <Text style={styles.fieldLabel}>Cooldown (hrs)</Text>
+                    <Text style={styles.fieldLabel}>Hours before it can fire again</Text>
                     <TextInput
                       style={styles.input}
                       value={form.cooldownHours}

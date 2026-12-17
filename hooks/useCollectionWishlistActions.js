@@ -248,10 +248,12 @@ export function useCollectionWishlistActions() {
 
   /* --------------- Public API --------------- */
 
-  async function addToCollection({ cardId, variation, quantity = 1 }) {
+  // refetch: false leaves reloading the collection to the caller, for adding many in a row
+  async function addToCollection({ cardId, variation, quantity = 1, refetch = true }) {
     const v = asVar(variation);
     return addToCollectionMut({
       variables: { cardId: asStr(cardId), variation: v, quantity },
+      ...(refetch ? {} : { refetchQueries: [], awaitRefetchQueries: false }),
     });
   }
 

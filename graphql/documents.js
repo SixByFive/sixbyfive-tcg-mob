@@ -3,6 +3,7 @@
 // Replaces all @sixbyfive/tcg-binder document imports throughout the app.
 
 import { gql } from "@apollo/client";
+import { ENTRY_CARD_FIELDS } from "../utils/entryItem";
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
@@ -848,14 +849,13 @@ export const MyCollectionForTradeDocument = gql`
 export const MyCollectionForListingDocument = gql`
   query MyCollectionForListing {
     myCollection {
+      id
       cardId
       quantity
       condition
       variation
       card {
-        id name number rarity
-        set { name releaseDate }
-        images { small large }
+        ${ENTRY_CARD_FIELDS}
       }
     }
   }

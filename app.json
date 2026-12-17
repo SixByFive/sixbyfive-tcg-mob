@@ -89,7 +89,7 @@
       "EXPO_PUBLIC_GRAPHQL_ENDPOINT": "https://backendtcg.sixbyfive.com/graphql",
       "EXPO_PUBLIC_ASSET_BASE_URL": "https://backendtcg.sixbyfive.com",
       "EXPO_PUBLIC_SOCKET_URL": "https://backendtcg.sixbyfive.com",
-      "EXPO_PUBLIC_DEV_MODE": false,
+      "EXPO_PUBLIC_DEV_MODE": true,
 
       "EXPO_PUBLIC_GRAPHQL_ENDPOINT_LOCAL": "http://10.0.2.2:4010/graphql",
 

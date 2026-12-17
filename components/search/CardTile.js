@@ -1,94 +1,14 @@
 // components/search/CardTile.js
 //
-// UPDATED (2026-01-21):
-// - FIX: Remove JSON.stringify memo key (expensive + causes churn).
-// - CHANGE: Accept derived price props (averagePrice / bestPrice / averagePriceFormatted)
-//           so Search renderItem doesn't create a new item object.
-// - PERF: Wrap CardTile in React.memo with a custom comparator to prevent re-render jitter.
-// - PERF: best-price selection memo now depends on stable inputs, not stringified arrays.
+// A search result: picture, name, set, number, what its variants cost, and the two quick-add buttons.
+// Wrapped in React.memo with its own comparison so scrolling does not re-render every tile.
 
 import { Ionicons } from "@expo/vector-icons";
-import React, { useMemo } from "react";
+import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { COLORS } from "../../theme/colors";
-import { getBestPrice, normalizeImageUrl } from "../../utils/cards";
+import { normalizeImageUrl } from "../../utils/cards";
 import CardImage from "../common/CardImage";
-import AvgPriceBlock from "./AvgPriceBlock";
-
-/* ---------- local helpers for robust fallback ---------- */
-
-function isNum(x) {
-  return typeof x === "number" && Number.isFinite(x);
-}
-
-function pickValue(p) {
-  // prefer market → gbp → mid → low → high
-  if (!p) return undefined;
-  return (
-    (isNum(p.market) ? p.market : undefined) ??
-    (isNum(p.gbp) ? p.gbp : undefined) ??
-    (isNum(p.mid) ? p.mid : undefined) ??
-    (isNum(p.low) ? p.low : undefined) ??
-    (isNum(p.high) ? p.high : undefined)
-  );
-}
-
-function canonicalVariant(v) {
-  const s = String(v ?? "normal")
-    .toLowerCase()
-    .trim();
-  if (!s) return "normal";
-  if (
-    [
-      "reverse",
-      "reverse holo",
-      "reverse-holo",
-      "reverseholo",
-      "reverseholofoil",
-    ].includes(s)
-  )
-    return "reverseHolofoil";
-  if (["holo", "holofoil", "holo foil"].includes(s)) return "holofoil";
-  if (
-    ["first edition", "firstedition", "1st edition", "1stedition"].includes(s)
-  )
-    return "firstEdition";
-  return s;
-}
-
-function hasAnyValue(p) {
-  return (
-    isNum(p?.market) ||
-    isNum(p?.gbp) ||
-    isNum(p?.mid) ||
-    isNum(p?.low) ||
-    isNum(p?.high) ||
-    isNum(p?.tcgplayer) ||
-    isNum(p?.cardmarket)
-  );
-}
-
-function localBestPrice(prices = []) {
-  if (!Array.isArray(prices) || prices.length === 0) return null;
-
-  // normalize variants for ordering
-  const rows = prices
-    .map((r) =>
-      r ? { ...r, _v: canonicalVariant(r.variation ?? r.variant) } : null,
-    )
-    .filter(Boolean)
-    .filter(hasAnyValue);
-
-  if (rows.length === 0) return null;
-
-  const pref = ["normal", "holofoil", "holo", "reverseHolofoil", "reverse"];
-  for (const v of pref) {
-    const hit = rows.find((r) => r._v === v && pickValue(r) != null);
-    if (hit) return hit;
-  }
-
-  return rows.find((r) => pickValue(r) != null) || null;
-}
 
 /* -------------------------------------------------------------------------- */
 /*  Memoized tile                                                             */
@@ -101,51 +21,7 @@ function CardTileInner({
   onAddToWishlist,
   isInCollection = false,
   isInWishlist = false,
-
-  // UPDATED: derived price props (so parent doesn't create a new item object)
-  averagePrice,
-  bestPrice,
-  averagePriceFormatted,
 }) {
-  const pricesArray = Array.isArray(item?.prices)
-    ? item.prices
-    : Array.isArray(item?.pricing)
-      ? item.pricing
-      : [];
-
-  // UPDATED: compute best price only when inputs actually change
-  const best = useMemo(() => {
-    // Prefer explicitly passed bestPrice from parent if present
-    if (bestPrice && hasAnyValue(bestPrice)) return bestPrice;
-
-    const utilResult = getBestPrice(
-      { ...item, prices: pricesArray },
-      { strategy: "recent" },
-    );
-    const useUtil = utilResult && hasAnyValue(utilResult);
-    return useUtil ? utilResult : localBestPrice(pricesArray);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bestPrice, item?.id, pricesArray]);
-
-  // Derive values for AvgPriceBlock
-  const tcgp = useMemo(() => {
-    if (!best) return undefined;
-    return (
-      (isNum(best.tcgplayer) ? best.tcgplayer : undefined) ?? pickValue(best)
-    );
-  }, [best]);
-
-  const cmkt = useMemo(() => {
-    if (!best) return undefined;
-    return isNum(best.cardmarket) ? best.cardmarket : undefined;
-  }, [best]);
-
-  // (Optional) accept derived averagePriceFormatted if parent provided it
-  // Not currently displayed in this tile because AvgPriceBlock handles UI,
-  // but keeping for future / parity.
-  const _avg = averagePrice; // eslint-disable-line no-unused-vars
-  const _avgFmt = averagePriceFormatted; // eslint-disable-line no-unused-vars
-
   const imageUri = normalizeImageUrl(item?.image);
 
   return (
@@ -175,13 +51,9 @@ function CardTileInner({
           <Text style={styles.cardMetaStrong}>#{item?.number ?? "—"}</Text>
         </View>
 
-        <View style={{ marginTop: 8 }}>
-          {tcgp != null || cmkt != null ? (
-            <AvgPriceBlock tcgp={tcgp} cmkt={cmkt} />
-          ) : (
-            <Text style={[styles.cardMeta, { textAlign: "right" }]}>—</Text>
-          )}
-        </View>
+        <Text style={styles.priceLine} numberOfLines={3}>
+          {item?.priceLine ?? "No price yet"}
+        </Text>
       </View>
 
       <View style={styles.actionBar}>
@@ -223,22 +95,7 @@ function areEqual(prev, next) {
   if (!!prev.isInCollection !== !!next.isInCollection) return false;
   if (!!prev.isInWishlist !== !!next.isInWishlist) return false;
 
-  // Derived pricing props (if you pass them)
-  if ((prev.averagePriceFormatted ?? "") !== (next.averagePriceFormatted ?? ""))
-    return false;
-
-  // If parent passed bestPrice, use a small fingerprint
-  const pa = prev.bestPrice;
-  const pb = next.bestPrice;
-  const paKey =
-    pa && typeof pa === "object"
-      ? `${pa.variation ?? pa.variant ?? ""}:${pa.market ?? pa.gbp ?? pa.mid ?? pa.low ?? pa.high ?? ""}`
-      : "";
-  const pbKey =
-    pb && typeof pb === "object"
-      ? `${pb.variation ?? pb.variant ?? ""}:${pb.market ?? pb.gbp ?? pb.mid ?? pb.low ?? pb.high ?? ""}`
-      : "";
-  if (paKey !== pbKey) return false;
+  if ((a.priceLine ?? "") !== (b.priceLine ?? "")) return false;
 
   return true;
 }
@@ -327,6 +184,7 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   cardMetaStrong: { color: COLORS.text, fontSize: 12, fontWeight: "700" },
+  priceLine: { color: COLORS.text, fontSize: 11.5, marginTop: 8, minHeight: 30 },
   actionBar: {
     flexDirection: "row",
     gap: 6,

@@ -1,7 +1,5 @@
-// utils/setEra.native.js
-// Purpose: infer a set "era" (e.g., 'sv', 'swsh', 'wotc') from a set's metadata.
-
-// ---------------- Era lookup tables ----------------
+// utils/setEra.native.js — the same rules as the web app's utils/setEra.js
+// Derive a coarse era key for a set using series, abbreviation, and code.
 
 const SERIES_TO_ERA = {
   "mega evolutions": "me",
@@ -18,6 +16,8 @@ const SERIES_TO_ERA = {
   "gym": "wotc",
   "base": "wotc",
   "wizards": "wotc",
+  "pop series": "pop",
+  "trainer kit": "tk",
 };
 
 const SERIES_ID_TO_ERA = {
@@ -34,13 +34,30 @@ const SERIES_ID_TO_ERA = {
   base: "wotc",
   neo: "wotc",
   gym: "wotc",
+  pop: "pop",
+  tk: "tk",
+  20: "mcdonald's",
+};
+
+// Sets whose series would file them under the wrong era, by set code
+const SET_CODE_TO_ERA = {
+  np: "misc", // Nintendo Black Star Promos: the catalog has it in the POP series
 };
 
 const WOTC_ABBRS = new Set([
-  "BS", "JU", "FO", "B2", "TR", "G1", "G2", "LC", "N1", "N2", "N3", "N4",
+  "BS",
+  "JU",
+  "FO",
+  "B2",
+  "TR",
+  "G1",
+  "G2",
+  "LC",
+  "N1",
+  "N2",
+  "N3",
+  "N4",
 ]);
-
-// ---------------- Helpers ----------------
 
 function normalizeString(value, mode = "lower") {
   if (typeof value !== "string") return "";
@@ -49,8 +66,9 @@ function normalizeString(value, mode = "lower") {
 }
 
 function eraFromSeries(series) {
-  const key = normalizeString(series);
+  const key = normalizeString(series).replace(/[^a-z0-9& ]+/g, "");
   if (!key) return null;
+
   for (const [match, era] of Object.entries(SERIES_TO_ERA)) {
     if (key.includes(match)) return era;
   }
@@ -62,7 +80,6 @@ function eraFromSeriesId(seriesId) {
   if (!key) return null;
   if (SERIES_ID_TO_ERA[key]) return SERIES_ID_TO_ERA[key];
 
-  // Fallbacks by prefix
   if (key.startsWith("me")) return "me";
   if (key.startsWith("sv")) return "sv";
   if (key.startsWith("swsh")) return "swsh";
@@ -74,6 +91,8 @@ function eraFromSeriesId(seriesId) {
   if (key.startsWith("pl")) return "dp";
   if (key.startsWith("ex")) return "ex";
   if (key.startsWith("ecard")) return "ecard";
+  if (key.startsWith("20")) return "McDonald's";
+  if (key.startsWith("pop")) return "pop";
   if (key.startsWith("base") || key.startsWith("neo") || key.startsWith("gym")) return "wotc";
 
   return null;
@@ -83,7 +102,7 @@ function eraFromAbbr(abbr) {
   const key = normalizeString(abbr, "upper");
   if (!key) return null;
 
-  if (key.startsWith("ME")) return "me";
+if (key.startsWith("ME")) return "me";
   if (key.startsWith("SV")) return "sv";
   if (key.startsWith("SW") || key.startsWith("SS")) return "swsh";
   if (key.startsWith("SM")) return "sm";
@@ -93,6 +112,7 @@ function eraFromAbbr(abbr) {
   if (key.startsWith("DP") || key.startsWith("PL")) return "dp";
   if (key.startsWith("EX")) return "ex";
   if (key.startsWith("EC")) return "ecard";
+  if (key.startsWith("20")) return "McDonald's";
   if (WOTC_ABBRS.has(key)) return "wotc";
   return null;
 }
@@ -101,66 +121,65 @@ function eraFromCode(code) {
   const raw = normalizeString(code).replace(/\s+/g, "");
   if (!raw) return null;
 
-  const cleaned = raw.replace(/\./g, ""); // handles sv03.5 → sv035
-  if (cleaned.startsWith("me")) return "me";
+  const cleaned = raw.replace(/\./g, "");
+
+  if (cleaned.startsWith("mcd") || /^(19|20)\d{2}/.test(cleaned)) return "mcds";
+
+  if (cleaned.startsWith("me") || 
+    cleaned === "30th" ||
+    cleaned === "30th-c"
+  ) 
+    return "me";
   if (cleaned.startsWith("sv")) return "sv";
-
-  if (cleaned.startsWith("swsh") || cleaned === "pgo" || cleaned === "cel25" || cleaned === "fut2020")
-    return "swsh";
-
-  if (cleaned.startsWith("sm") || ["smp", "sm115", "det1", "sma"].includes(cleaned))
-    return "sm";
-
-  if (cleaned.startsWith("xy") || ["xyp", "xy0", "kss"].includes(cleaned))
-    return "xy";
-
-  if (cleaned.startsWith("bw") || cleaned === "bwp")
-    return "bw";
-
-  if (cleaned.startsWith("hgss") || cleaned === "hsp")
-    return "hgss";
-
-  if (cleaned.startsWith("dp") || cleaned.startsWith("pl"))
-    return "dp";
-
-  if (cleaned.startsWith("ex"))
-    return "ex";
-
-  if (cleaned.startsWith("ecard"))
-    return "ecard";
-
   if (
-    ["lc"].includes(cleaned) ||
+    cleaned.startsWith("swsh") ||
+    cleaned === "pgo" ||
+    cleaned === "cel25" ||
+    cleaned === "fut2020"
+  )
+    return "swsh";
+  if (
+    cleaned.startsWith("sm") ||
+    cleaned === "smp" ||
+    cleaned === "sm115" ||
+    cleaned === "det1" ||
+    cleaned === "sma"
+  )
+    return "sm";
+  if (cleaned.startsWith("xy") || cleaned === "xyp" || cleaned === "xy0" || cleaned === "kss")
+    return "xy";
+  if (cleaned.startsWith("bw") || cleaned === "bwp") return "bw";
+  if (cleaned.startsWith("hgss") || cleaned === "hsp") return "hgss";
+  if (cleaned.startsWith("dp") || cleaned.startsWith("pl")) return "dp";
+  if (cleaned.startsWith("ex")) return "ex";
+  if (cleaned.startsWith("ecard")) return "ecard";
+  if (
     cleaned.startsWith("base") ||
     cleaned.startsWith("neo") ||
-    cleaned.startsWith("gym")
-  ) {
+    cleaned.startsWith("gym") ||
+    cleaned === "lc"
+  )
     return "wotc";
-  }
 
   return null;
 }
 
-// ---------------- Public API ----------------
-
-// CHANGED: precedence so code outranks abbr (fixes 151 / sv03.5 with abbr MEW)
+/**
+ * Infer a display era key (`sv`, `swsh`, `sm`, `xy`, `bw`, `hgss`, `dp`, `ex`, `ecard`, `wotc`, `misc`)
+ * based on the data we have for a set.
+ */
 export function inferSetEra(input) {
   if (!input) return "misc";
+  const override = SET_CODE_TO_ERA[normalizeString(input.code)];
+  if (override) return override;
 
-  // Some backends use series_id/seriesId; be permissive.
-  const seriesId =
-    input.seriesId ??
-    input.series_id ??
-    input.seriesID ??
-    null;
-
-  const fromSeriesId = eraFromSeriesId(seriesId);
+  const fromSeriesId = eraFromSeriesId(input.seriesId);
   if (fromSeriesId) return fromSeriesId;
 
   const fromSeries = eraFromSeries(input.series);
   if (fromSeries) return fromSeries;
 
-  // Prefer code over abbr to avoid mis-bucket when abbr collides (e.g., MEW).
+  // Code outranks abbr: 151 (sv03.5) is abbreviated MEW, which reads as Mega Evolution
   const fromCode = eraFromCode(input.code);
   if (fromCode) return fromCode;
 

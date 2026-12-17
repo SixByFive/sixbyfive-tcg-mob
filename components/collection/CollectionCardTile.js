@@ -1,81 +1,11 @@
 // components/collection/CollectionCardTile.js
 
 import { Ionicons } from "@expo/vector-icons";
-import React, { useMemo } from "react";
+import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { COLORS } from "../../theme/colors";
 import { normalizeImageUrl } from "../../utils/cards";
 import CardImage from "../common/CardImage";
-
-/* =================== Price helpers (provider-agnostic) =================== */
-
-// Normalize a single row into a consistent shape.
-function normalizePriceRow(p) {
-  if (!p || typeof p !== "object") return null;
-  const provider =
-    (p.provider ?? p.source ?? "").toString().toLowerCase() || null;
-  const variant =
-    (p.variant ?? p.variation ?? "").toString().toLowerCase() || null;
-
-  // Prefer pre-converted GBP if present; otherwise keep mid/market.
-  const gbp = Number.isFinite(p?.gbp) ? Number(p.gbp) : null;
-  const mid = Number.isFinite(p?.mid)
-    ? Number(p.mid)
-    : Number.isFinite(p?.market)
-      ? Number(p.market)
-      : null;
-
-  const low = Number.isFinite(p?.low) ? Number(p.low) : null;
-  const high = Number.isFinite(p?.high) ? Number(p.high) : null;
-  const currency = p?.currency ?? (gbp != null ? "GBP" : null);
-  const updatedAt = p?.updatedAt ?? p?.lastUpdated ?? null;
-
-  return {
-    provider,
-    variant,
-    gbp,
-    mid,
-    low,
-    high,
-    currency,
-    updatedAt,
-    _raw: p,
-  };
-}
-
-// Fold shapes into an array we can evaluate.
-function collectPriceRows(item) {
-  const rows = [];
-  const a = Array.isArray(item?.prices) ? item.prices : null;
-  const b = Array.isArray(item?.pricing) ? item.pricing : null;
-  const c =
-    item?.priceLatest && !Array.isArray(item.priceLatest)
-      ? [item.priceLatest]
-      : null;
-
-  if (a) rows.push(...a);
-  if (b) rows.push(...b);
-  if (c) rows.push(...c);
-
-  return rows.map(normalizePriceRow).filter(Boolean);
-}
-
-// Pick a single best overall row:
-// 1) Prefer rows that have GBP
-// 2) Among those, prefer the most recently updated (by updatedAt)
-// 3) Else, take the first available row
-function pickBestOverall(rows) {
-  if (!rows?.length) return null;
-  const gbpRows = rows.filter((r) => typeof r.gbp === "number");
-  const list = gbpRows.length ? gbpRows : rows;
-
-  const dated = list.filter((r) => !!r.updatedAt);
-  if (dated.length) {
-    dated.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
-    return dated[0];
-  }
-  return list[0];
-}
 
 /* =================== Lightweight price UI =================== */
 
@@ -150,20 +80,13 @@ function PricePillInline({ priceRow }) {
 /* =================== Component =================== */
 
 export default function CollectionCardTile({
-  item = {}, // { id, name, setName, number, image, prices/pricing/priceLatest, _collection? }
+  item = {}, // an entryItem (utils/entryItem) with _collection
   onView, // () => void
   onEdit, // () => void
   onRemove, // () => void
 }) {
-  // Compute best price once, provider-agnostic.
-  const bestPriceRow = useMemo(() => {
-    const rows = collectPriceRows(item);
-    return pickBestOverall(rows);
-  }, [item]);
-
   const imageUri = normalizeImageUrl(item?.image);
   const qty = Number(item?._collection?.quantity ?? 0) || 0;
-  const variation = String(item?._collection?.variation ?? "normal");
 
   return (
     <View style={styles.card}>
@@ -171,6 +94,7 @@ export default function CollectionCardTile({
         <View style={styles.cardImageWrap}>
           <CardImage
             uri={imageUri}
+            fallbackUri={item?.fallbackImage}
             name={item?.name}
             cardId={item?.id}
             style={styles.cardImage}
@@ -189,8 +113,8 @@ export default function CollectionCardTile({
 
           {/* Variation tag */}
           <View style={styles.variationPill}>
-            <Text style={styles.variationText}>
-              {variationLabel(variation)}
+            <Text style={styles.variationText} numberOfLines={1}>
+              {item?.variantLabel}
             </Text>
           </View>
         </View>
@@ -209,7 +133,7 @@ export default function CollectionCardTile({
 
           {/* Inline price pill */}
           <View style={{ marginTop: 8 }}>
-            <PricePillInline priceRow={bestPriceRow} />
+            <PricePillInline priceRow={item?.priceRow} />
           </View>
         </View>
       </Pressable>
@@ -230,22 +154,6 @@ export default function CollectionCardTile({
       </View>
     </View>
   );
-}
-
-function variationLabel(v) {
-  const k = String(v || "")
-    .toLowerCase()
-    .replace(/[\s_-]/g, "");
-  if (
-    k === "reverse" ||
-    k === "reverseholo" ||
-    k === "reverseholofoil" ||
-    k === "rev"
-  )
-    return "Reverse";
-  if (k === "holo" || k === "holofoil" || k === "foil") return "Holo";
-  if (k === "normal" || k === "nonholo" || k === "nonfoil") return "Normal";
-  return v || "Normal";
 }
 
 function ActionGhost({ icon, label, color, onPress }) {
@@ -313,6 +221,7 @@ const styles = StyleSheet.create({
   qtyText: { color: "#fff", fontWeight: "800", fontSize: 11 },
 
   variationPill: {
+    maxWidth: "62%", // a stamped variant has a long name
     position: "absolute",
     right: 8,
     top: 8,

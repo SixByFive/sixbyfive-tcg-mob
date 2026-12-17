@@ -48,8 +48,17 @@ import { router } from "expo-router";
 import PageHeaderBackSimple from "../components/common/PageHeaderBackSimple";
 import WalletSheet from "../components/wallet/WalletSheet";
 import PriceAlertsSheet from "../components/alerts/PriceAlertsSheet";
+import ScanShareSetting from "../components/scan/ScanShareSetting";
 import { COLORS } from "../theme/colors";
-import { clearToken, clearRefreshToken, getToken } from "../lib/auth";
+import { getToken } from "../lib/auth";
+import {
+  changeEmail,
+  changePassword,
+  confirmTwoFactorSetup,
+  disableTwoFactor,
+  startTwoFactorSetup,
+} from "../lib/authApi";
+import { clearSession, getFreshToken, signOut, storeSession } from "../lib/session";
 
 // Notification prefs + permissions helpers
 import {
@@ -184,39 +193,6 @@ const REQUEST_PARENT_VERIFICATION = gql`
   }
 `;
 
-const CHANGE_PASSWORD = gql`
-  mutation ChangePassword($currentPassword: String!, $newPassword: String!) {
-    changePassword(currentPassword: $currentPassword, newPassword: $newPassword)
-  }
-`;
-
-const CHANGE_EMAIL = gql`
-  mutation ChangeEmail($newEmail: String!, $currentPassword: String!) {
-    changeEmail(newEmail: $newEmail, currentPassword: $currentPassword)
-  }
-`;
-
-const ENABLE_2FA = gql`
-  mutation EnableTwoFactor {
-    enableTwoFactor {
-      otpauthUrl
-      qrCodeDataURL
-    }
-  }
-`;
-
-const VERIFY_2FA = gql`
-  mutation VerifyTwoFactor($code: String!) {
-    verifyTwoFactor(code: $code)
-  }
-`;
-
-const DISABLE_2FA = gql`
-  mutation DisableTwoFactor($code: String!) {
-    disableTwoFactor(code: $code)
-  }
-`;
-
 export default function Settings() {
   const client = useApolloClient();
 
@@ -224,8 +200,7 @@ export default function Settings() {
   const appVersion = Constants.expoConfig?.version ?? "1.0.0";
 
   async function handleSignOut() {
-    await clearToken();
-    await clearRefreshToken();
+    await signOut();
     await client.clearStore();
     router.replace("/auth");
   }
@@ -698,21 +673,14 @@ export default function Settings() {
     setPwStatus({ type: "info", message: "Updating..." });
 
     try {
-      const { data } = await client.mutate({
-        mutation: CHANGE_PASSWORD,
-        variables: {
-          currentPassword: pwFields.current,
-          newPassword: pwFields.next,
-        },
-        fetchPolicy: "no-cache",
+      const tokens = await changePassword({
+        accessToken: await getFreshToken(),
+        currentPassword: pwFields.current,
+        newPassword: pwFields.next,
       });
-
-      if (data?.changePassword) {
-        setPwStatus({ type: "success", message: "Password updated!" });
-        setPwFields({ current: "", next: "", confirm: "" });
-      } else {
-        throw new Error("Unknown error");
-      }
+      await storeSession(tokens); // the old tokens stopped working with the old password
+      setPwStatus({ type: "success", message: "Password updated! Your other devices have been signed out." });
+      setPwFields({ current: "", next: "", confirm: "" });
     } catch (err) {
       devLogGqlError(err, "changePassword failed");
       setPwStatus({
@@ -766,26 +734,17 @@ export default function Settings() {
     setEmailStatus({ type: "info", message: "Updating email..." });
 
     try {
-      const { data } = await client.mutate({
-        mutation: CHANGE_EMAIL,
-        variables: {
-          newEmail: emailFields.email,
-          currentPassword: emailFields.currentPassword,
-        },
-        fetchPolicy: "no-cache",
+      await changeEmail({
+        accessToken: await getFreshToken(),
+        email: emailFields.email.trim(),
+        password: emailFields.currentPassword,
       });
-
-      if (data?.changeEmail) {
-        setEmailStatus({
-          type: "success",
-          message:
-            "Email changed! Please verify your new email address before using it for login.",
-        });
-        setEmailFields((f) => ({ ...f, currentPassword: "" }));
-        await refetchMe();
-      } else {
-        throw new Error("Unknown error");
-      }
+      setEmailStatus({
+        type: "success",
+        message: "Email changed! Please verify your new email address before using it for login.",
+      });
+      setEmailFields((f) => ({ ...f, currentPassword: "" }));
+      await refetchMe();
     } catch (err) {
       devLogGqlError(err, "changeEmail failed");
       setEmailStatus({
@@ -842,21 +801,14 @@ export default function Settings() {
   async function start2FA() {
     setTwoFA((s) => ({ ...s, loading: true, generalStatus: null }));
     try {
-      const { data } = await client.mutate({
-        mutation: ENABLE_2FA,
-        fetchPolicy: "no-cache",
-      });
-      if (data?.enableTwoFactor) {
-        setTwoFA((s) => ({
-          ...s,
-          loading: false,
-          showSetup: true,
-          setupUrl: data.enableTwoFactor.otpauthUrl,
-          qrCode: data.enableTwoFactor.qrCodeDataURL,
-        }));
-      } else {
-        throw new Error("Failed to begin 2FA setup");
-      }
+      const setup = await startTwoFactorSetup(await getFreshToken());
+      setTwoFA((s) => ({
+        ...s,
+        loading: false,
+        showSetup: true,
+        setupUrl: setup.otpauthUrl,
+        qrCode: setup.qrCodeDataURL,
+      }));
     } catch (err) {
       devLogGqlError(err, "enableTwoFactor failed");
       setTwoFA((s) => ({
@@ -873,27 +825,18 @@ export default function Settings() {
   async function verify2FA() {
     setTwoFA((s) => ({ ...s, loading: true, verifyStatus: null }));
     try {
-      const { data } = await client.mutate({
-        mutation: VERIFY_2FA,
-        variables: { code: twoFA.verifyCode },
-        fetchPolicy: "no-cache",
-      });
-
-      if (data?.verifyTwoFactor) {
-        setTwoFA((s) => ({
-          ...s,
-          loading: false,
-          enabled: true,
-          showSetup: false,
-          setupUrl: "",
-          qrCode: "",
-          verifyCode: "",
-          verifyStatus: { type: "success", message: "2FA enabled!" },
-        }));
-        await refetchMe();
-      } else {
-        throw new Error("Invalid 2FA code");
-      }
+      await confirmTwoFactorSetup({ accessToken: await getFreshToken(), code: twoFA.verifyCode });
+      setTwoFA((s) => ({
+        ...s,
+        loading: false,
+        enabled: true,
+        showSetup: false,
+        setupUrl: "",
+        qrCode: "",
+        verifyCode: "",
+        verifyStatus: { type: "success", message: "2FA enabled!" },
+      }));
+      await refetchMe();
     } catch (err) {
       devLogGqlError(err, "verifyTwoFactor failed");
       setTwoFA((s) => ({
@@ -910,27 +853,18 @@ export default function Settings() {
   async function disable2FA() {
     setTwoFA((s) => ({ ...s, loading: true, generalStatus: null }));
     try {
-      const { data } = await client.mutate({
-        mutation: DISABLE_2FA,
-        variables: { code: twoFA.verifyCode },
-        fetchPolicy: "no-cache",
+      await disableTwoFactor({ accessToken: await getFreshToken(), code: twoFA.verifyCode });
+      setTwoFA({
+        enabled: false,
+        showSetup: false,
+        setupUrl: "",
+        qrCode: "",
+        verifyCode: "",
+        loading: false,
+        verifyStatus: null,
+        generalStatus: { type: "success", message: "2FA disabled." },
       });
-
-      if (data?.disableTwoFactor) {
-        setTwoFA({
-          enabled: false,
-          showSetup: false,
-          setupUrl: "",
-          qrCode: "",
-          verifyCode: "",
-          loading: false,
-          verifyStatus: null,
-          generalStatus: { type: "success", message: "2FA disabled." },
-        });
-        await refetchMe();
-      } else {
-        throw new Error("Failed to disable 2FA");
-      }
+      await refetchMe();
     } catch (err) {
       devLogGqlError(err, "disableTwoFactor failed");
       setTwoFA((s) => ({
@@ -1135,8 +1069,7 @@ export default function Settings() {
         fetchPolicy: "no-cache",
       });
       if (res?.deleteAccount) {
-        await clearToken();
-        await clearRefreshToken();
+        await clearSession(); // the account is gone, and its sessions with it
         await client.clearStore();
         router.replace("/auth");
       } else {
@@ -2251,6 +2184,8 @@ export default function Settings() {
       ========================= */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Privacy & Data</Text>
+
+        <ScanShareSetting />
 
         <Pressable
           style={styles.rowBtn}

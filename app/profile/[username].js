@@ -367,7 +367,7 @@ export default function PublicProfile() {
                   setName: c.setName ?? "",
                   number: String(c.number ?? ""),
                   image: c.image ?? "",
-                  prices: JSON.stringify(c.prices || []),
+                  variation: c.variation ?? "",
                 },
               })
             }
@@ -397,7 +397,7 @@ export default function PublicProfile() {
                   setName: card.setName ?? "",
                   number: String(card.number ?? ""),
                   image: card.image ?? "",
-                  prices: JSON.stringify(card.prices || []),
+                  variation: card.variation ?? "",
                 },
               })
             }

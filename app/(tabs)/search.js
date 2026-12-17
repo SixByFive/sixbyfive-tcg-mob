@@ -9,7 +9,7 @@
 // - KEEP: Hydrate search inputs from route params (Home -> Resume works)
 // - KEEP: Existing search, filtering, sorting, and UI behaviour
 
-import { useApolloClient, useLazyQuery, useMutation } from "@apollo/client";
+import { useMutation } from "@apollo/client";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import React, {
   useCallback,
@@ -38,8 +38,6 @@ import Animated, {
 import {
   AddToCollectionDocument,
   AddToWishlistDocument,
-  CardByIdDocument,
-  SearchCardsDocument,
 } from "../../graphql/documents";
 import { useMeQuery } from "../../hooks/useMeQuery";
 import * as SecureStore from "expo-secure-store";
@@ -54,10 +52,18 @@ import {
   buildMyCollectionRefetchQueries,
   upsertMyCollectionEntry,
 } from "../../utils/apolloCollectionCache";
+import { searchCards } from "../../utils/catalogApi";
+import {
+  canonicalVariantForBackend,
+  initialVariationFor,
+  variationKeysFor,
+} from "../../utils/cardVariations";
+import { formatVariationFor, variationLabelsOf } from "../../utils/formatVariation";
+import { naturalCompare } from "../../utils/collectionOrder";
+import { priceRowsOf, tilePriceLine, variantPrice } from "../../utils/variantPrices";
 
 // We now load everything in a single query (no paging)
 const CARDSEARCH_LIMIT = 1200;
-const GBP_SYMBOL = "\u00A3";
 
 /* -------------------------------------------------------------------------- */
 /*  "Continue where you left off" (Home -> Resume search)                      */
@@ -181,196 +187,17 @@ function extractErrorMessage(error) {
   if (typeof error === "string" && error.trim()) return error;
   return "";
 }
-function isForeignKeyConstraintError(error) {
-  const message = extractErrorMessage(error);
-  return typeof message === "string" && /foreign key/i.test(message);
-}
-
-function canonicalVariantKey(raw) {
-  const value = String(raw ?? "normal")
-    .trim()
-    .toLowerCase();
-  if (!value || value === "normal") return "Normal";
-  if (
-    [
-      "reverse",
-      "reverse holo",
-      "reverse-holo",
-      "reverseholo",
-      "reverseholofoil",
-    ].includes(value)
-  )
-    return "Reverse Holo";
-  if (["holo", "holofoil", "holo foil"].includes(value)) return "Holo";
-  if (
-    ["firstedition", "first edition", "1stedition", "1st edition"].includes(
-      value,
-    )
-  )
-    return "1st Ed";
-  return "Normal";
-}
-
-function firstNumber(...values) {
-  for (const v of values)
-    if (typeof v === "number" && Number.isFinite(v)) return v;
-  return null;
-}
-
-/* ---------------- PRICE HANDLING (GBP-only) ----------------- */
-
-function normalizePriceEntry(price) {
-  if (!price || typeof price !== "object") return null;
-
-  const variation = canonicalVariantKey(
-    price.variation ?? price.variant ?? "normal",
-  );
-
-  const market =
-    firstNumber(price.gbp, price.market, price.mid, price.low, price.high) ??
-    null;
-
-  return { variation, market };
-}
-
-function normalizePriceList(list) {
-  if (!Array.isArray(list)) return [];
-  const byVariant = new Map();
-
-  for (const price of list) {
-    const entry = normalizePriceEntry(price);
-    if (!entry) continue;
-    const key = entry.variation || "Normal";
-    const existing = byVariant.get(key);
-    if (!existing) {
-      byVariant.set(key, { ...entry });
-      continue;
-    }
-    if (entry.market != null && existing.market == null) {
-      existing.market = entry.market;
-    }
-  }
-
-  return Array.from(byVariant.values());
-}
-
-function hasPrice(entry) {
-  return !!(
-    entry &&
-    typeof entry.market === "number" &&
-    Number.isFinite(entry.market)
-  );
-}
-
-function computeAveragePrice(entry) {
-  if (!entry || !hasPrice(entry)) return null;
-  return entry.market;
-}
-
-function formatGBP(value) {
-  if (value == null || Number.isNaN(value)) return `${GBP_SYMBOL}--`;
-  return `${GBP_SYMBOL}${Number(value).toFixed(2)}`;
-}
-
-function getBestPrice(prices) {
-  if (!Array.isArray(prices) || prices.length === 0) return null;
-
-  const pref = ["Normal", "Holo", "Reverse Holo", "1st Ed"];
-
-  for (const key of pref) {
-    const hit = prices.find(
-      (p) => (p?.variation ?? p?.variant) === key && hasPrice(p),
-    );
-    if (hit) return hit;
-  }
-  return prices.find((p) => hasPrice(p)) || null;
-}
-
 /* ---------------- CARD NORMALISATION ---------------- */
 
-function collectVariantList(item) {
-  const variants = new Set();
-  const push = (v) => {
-    const key =
-      typeof v === "string"
-        ? canonicalVariantKey(v)
-        : canonicalVariantKey(
-            v?.key || v?.variant || v?.label || v?.displayName,
-          );
-    if (key) variants.add(key);
-  };
-
-  if (Array.isArray(item?.variants)) for (const v of item.variants) push(v);
-  if (Array.isArray(item?.variations)) for (const v of item.variations) push(v);
-
-  const source = Array.isArray(item?.latestPrices)
-    ? item.latestPrices
-    : Array.isArray(item?.prices)
-      ? item.prices
-      : [];
-  for (const p of source) {
-    if (typeof p === "string") push(p);
-    else if (p?.variation || p?.variant) push(p.variation || p.variant);
-  }
-
-  const out = Array.from(variants).filter(Boolean);
-  return out.length ? out : ["Normal"];
-}
-
 function resolveCardIdentifier(card) {
-  const normalize = (value) => {
-    if (value == null) return null;
-    const str = String(value).trim();
-    if (!str) return null;
-    if (/^card-\d+$/i.test(str)) return null;
-    if (/^local-\w+/i.test(str)) return null;
-    return str;
-  };
-  const looksLikeCode = (value) => {
-    if (!value) return false;
-    const upper = value.toUpperCase();
-    if (upper.startsWith("CARD-")) return false;
-    return upper.includes("-") || upper.includes("/") || /\d/.test(upper);
-  };
-  const candidates = [
-    normalize(card?.cardId),
-    normalize(card?.id),
-    normalize(card?.code),
-    normalize(card?.card?.id),
-    normalize(card?.cardCode),
-    normalize(card?.card?.code),
-    normalize(
-      card?.setCode && card?.number ? `${card.setCode}-${card.number}` : null,
-    ),
-  ].filter(Boolean);
-  for (const candidate of candidates)
-    if (looksLikeCode(candidate)) return candidate;
-  return candidates[0] ?? null;
+  const value = String(card?.cardId ?? card?.id ?? "").trim();
+  return value && !/^card-\d+$/i.test(value) ? value : null;
 }
 
-function resolveVariation(card) {
-  if (!card) return "Normal";
-
-  if (Array.isArray(card?.variations) && card.variations.length > 0) {
-    for (const entry of card.variations) {
-      if (!entry) continue;
-      if (typeof entry === "string") return canonicalVariantKey(entry);
-      if (typeof entry === "object")
-        return canonicalVariantKey(
-          entry.variant || entry.variation || entry.displayName || entry.key,
-        );
-    }
-  }
-
-  if (Array.isArray(card?.variants) && card.variants.length > 0) {
-    for (const entry of card.variants) {
-      if (entry?.default)
-        return canonicalVariantKey(entry.key || entry.label || "normal");
-    }
-  }
-
-  if (card?.variation) return canonicalVariantKey(card.variation);
-  return "Normal";
+// What the quick "Add" and "Wishlist" buttons save: the card's "normal" variant, else its first priced one, else its first
+function quickAddVariation(card) {
+  const rows = card?.prices ?? [];
+  return canonicalVariantForBackend(initialVariationFor(card, variationKeysFor(card, rows), rows));
 }
 
 function normalizeCardsearchItem(item, index = 0) {
@@ -380,32 +207,27 @@ function normalizeCardsearchItem(item, index = 0) {
   const number = item.number || "";
   const setName = setRecord.name || item.setName || setCode || "";
   const image = item.images?.large || item.images?.small || item.image || null;
-  const variations = collectVariantList(item);
-  const prices = normalizePriceList(item.latestPrices ?? item.prices ?? []);
-
+  const prices = priceRowsOf(item);
   const rawRarity = item.rarity || null;
-  const rarityGroupId = getRarityGroupId(rawRarity);
-
-  const preferredId =
-    item.cardId ||
-    item.id ||
-    (setCode && number ? `${setCode}-${number}` : null);
-  const id = preferredId || `card-${index}`;
+  const id = item.id || item.cardId || `card-${index}`;
 
   return {
     id,
-    cardId: preferredId || id,
+    cardId: id,
     name: item.name || "",
     set: setCode || "",
     setCode,
     setName,
-    number: number || "",
+    number,
     image,
     tcgImageUrl: image,
     rarity: rawRarity,
-    rarityGroupId,
-    variations,
+    rarityGroupId: getRarityGroupId(rawRarity),
+    variants: Array.isArray(item.variants) ? item.variants : [],
+    variations: variationKeysFor(item, prices),
     prices,
+    price: variantPrice(item).price,
+    priceLine: tilePriceLine(item),
   };
 }
 
@@ -469,8 +291,7 @@ function applyFiltersAndSort(cards, filters) {
   const hasVariationFilter = variationSet.size > 0;
 
   let filtered = cards.filter((card) => {
-    const bestRow = getBestPrice(card.prices || []);
-    const price = computeAveragePrice(bestRow);
+    const price = card.price;
 
     if (onlyHasPrices && (price == null || Number.isNaN(price))) return false;
 
@@ -506,10 +327,8 @@ function applyFiltersAndSort(cards, filters) {
   const sorted = [...filtered];
 
   sorted.sort((a, b) => {
-    const aBest = getBestPrice(a.prices || []);
-    const bBest = getBestPrice(b.prices || []);
-    const aPrice = computeAveragePrice(aBest);
-    const bPrice = computeAveragePrice(bBest);
+    const aPrice = a.price;
+    const bPrice = b.price;
 
     const aNorm = normaliseRarity(a.rarity);
     const bNorm = normaliseRarity(b.rarity);
@@ -517,9 +336,6 @@ function applyFiltersAndSort(cards, filters) {
     const bGroup = b.rarityGroupId || getRarityGroupId(b.rarity || "");
     const aRank = aGroup ? (RARITY_RANK[aGroup] ?? 999) : 999;
     const bRank = bGroup ? (RARITY_RANK[bGroup] ?? 999) : 999;
-
-    const aNum = parseInt(a.number, 10);
-    const bNum = parseInt(b.number, 10);
 
     switch (sortBy) {
       case "price-asc": {
@@ -538,18 +354,10 @@ function applyFiltersAndSort(cards, filters) {
         return aRank - bRank || aNorm.localeCompare(bNorm);
       case "rarity-desc":
         return bRank - aRank || bNorm.localeCompare(aNorm);
-      case "number-asc": {
-        if (Number.isNaN(aNum) && Number.isNaN(bNum)) return 0;
-        if (Number.isNaN(aNum)) return 1;
-        if (Number.isNaN(bNum)) return -1;
-        return aNum - bNum;
-      }
-      case "number-desc": {
-        if (Number.isNaN(aNum) && Number.isNaN(bNum)) return 0;
-        if (Number.isNaN(aNum)) return 1;
-        if (Number.isNaN(bNum)) return -1;
-        return bNum - aNum;
-      }
+      case "number-asc":
+        return naturalCompare(a.number, b.number);
+      case "number-desc":
+        return naturalCompare(b.number, a.number);
       case "name-asc":
         return String(a.name).localeCompare(String(b.name));
       case "name-desc":
@@ -775,12 +583,12 @@ function AdvancedFiltersMobile({
             <Text style={styles.filtersSectionTitle}>Variants</Text>
             {availableVariations && availableVariations.length > 0 ? (
               <View style={styles.chipWrap}>
-                {availableVariations.map((variation) => {
-                  const isActive = variations?.includes(variation);
+                {availableVariations.map(({ key, label }) => {
+                  const isActive = variations?.includes(key);
                   return (
                     <TouchableOpacity
-                      key={variation}
-                      onPress={() => toggleArrayFilter("variations", variation)}
+                      key={key}
+                      onPress={() => toggleArrayFilter("variations", key)}
                       style={[styles.chip, isActive && styles.chipActive]}
                     >
                       <Text
@@ -789,7 +597,7 @@ function AdvancedFiltersMobile({
                           isActive && styles.chipTextActive,
                         ]}
                       >
-                        {variation}
+                        {label}
                       </Text>
                     </TouchableOpacity>
                   );
@@ -815,7 +623,6 @@ export default function SearchTab() {
   const didHydrateFromParamsRef = useRef(false);
 
   const toast = useToast();
-  const apollo = useApolloClient();
 
   const listRef = useRef(null);
 
@@ -889,15 +696,11 @@ export default function SearchTab() {
     onlyHasReverse: false,
   });
 
-  const [runSearch, { loading, error, called }] = useLazyQuery(
-    SearchCardsDocument,
-    {
-      fetchPolicy: "network-only",
-      nextFetchPolicy: "cache-first",
-      notifyOnNetworkStatusChange: true,
-      returnPartialData: false,
-    },
-  );
+  const [searchState, setSearchState] = useState({ loading: false, error: null, called: false });
+  const { loading, error, called } = searchState;
+  const searchRef = useRef(null); // the running search, so a newer one replaces it
+
+  useEffect(() => () => searchRef.current?.abort(), []);
 
   const canSearch = useMemo(
     () =>
@@ -923,25 +726,28 @@ export default function SearchTab() {
     const qNum = cleanString(number);
 
     setResults([]);
+    setSearchState({ loading: true, error: null, called: true });
 
-    runSearch({
-      variables: {
-        input: {
-          name: qName || undefined,
-          set: qSet || undefined,
-          number: qNum || undefined,
-          limit: CARDSEARCH_LIMIT,
-          offset: 0,
-        },
-      },
-      onCompleted: (res) => {
-        const payload = res?.searchCards;
-        const items = mapCardsearchItems(payload?.items || []);
-        const filtered = filterOutPocket(items, !/pocket/i.test(qSet || ""));
-        setResults(filtered);
-      },
-    });
-  }, [canSearch, name, setCode, number, runSearch, persistLastSearch]);
+    searchRef.current?.abort();
+    const controller = new AbortController();
+    searchRef.current = controller;
+    try {
+      const page = await searchCards({
+        name: qName,
+        set: qSet,
+        number: qNum,
+        limit: CARDSEARCH_LIMIT,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const items = mapCardsearchItems(page.items);
+      setResults(filterOutPocket(items, !/pocket/i.test(qSet || "")));
+      setSearchState({ loading: false, error: null, called: true });
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setSearchState({ loading: false, error: e, called: true });
+    }
+  }, [canSearch, name, setCode, number, persistLastSearch]);
 
   const availableRarities = useMemo(() => {
     const set = new Set();
@@ -951,17 +757,13 @@ export default function SearchTab() {
     return Array.from(set);
   }, [results]);
 
-  const availableVariations = useMemo(() => {
-    const set = new Set();
-    results.forEach((card) => {
-      if (Array.isArray(card.variations)) {
-        card.variations.forEach((v) => {
-          if (v) set.add(v);
-        });
-      }
-    });
-    return Array.from(set);
-  }, [results]);
+  const availableVariations = useMemo(
+    () =>
+      Object.entries(variationLabelsOf(results))
+        .map(([key, label]) => ({ key, label }))
+        .sort((a, b) => a.label.localeCompare(b.label)),
+    [results],
+  );
 
   const filteredResults = useMemo(
     () => applyFiltersAndSort(results, filters),
@@ -970,25 +772,6 @@ export default function SearchTab() {
 
   const { data: meData } = useMeQuery({ fetchPolicy: "cache-first" });
   const userId = meData?.me?.id ?? null;
-
-  const hydrateCardById = useCallback(
-    async (cardId, variation = "Normal") => {
-      if (!cardId) return false;
-      try {
-        const { data: cardData } = await apollo.query({
-          query: CardByIdDocument,
-          variables: { id: cardId, variant: variation || undefined },
-          fetchPolicy: "network-only",
-        });
-        const cardRecord =
-          cardData?.card ?? cardData?.cardById ?? cardData?.Card ?? null;
-        return Boolean(cardRecord?.id);
-      } catch {
-        return false;
-      }
-    },
-    [apollo],
-  );
 
   const wishlistSuccess = (result) => {
     const d = result?.data || {};
@@ -1021,34 +804,25 @@ export default function SearchTab() {
     awaitRefetchQueries: false,
   });
 
+  // "Added to collection", naming the variant when it is not the plain one
+  const addedMessage = (card, variation, where) => {
+    const label = formatVariationFor(card, variation);
+    return label === "Standard" ? `Added to ${where}` : `Added ${label} to ${where}`;
+  };
+
   const onAddToWishlist = async (card) => {
     const cardId = resolveCardIdentifier(card);
     if (!cardId) {
       toast.show("Missing card id", { type: "error" });
       return;
     }
-    const variation = resolveVariation(card);
-    const variables = { cardId, variation };
-
-    let res = await addToWishlist({ variables });
+    const variation = quickAddVariation(card);
+    const res = await addToWishlist({ variables: { cardId, variation } });
     if (wishlistSuccess(res)) {
-      toast.show("Added to wishlist", { type: "success" });
+      toast.show(addedMessage(card, variation, "wishlist"), { type: "success" });
       return;
     }
-
-    const err = res?.errors?.[0];
-    if (isForeignKeyConstraintError(err)) {
-      const hydrated = await hydrateCardById(cardId, variation);
-      if (hydrated) {
-        res = await addToWishlist({ variables });
-        if (wishlistSuccess(res)) {
-          toast.show("Added to wishlist", { type: "success" });
-          return;
-        }
-      }
-    }
-
-    const message = extractErrorMessage(err) || "Couldn't add to wishlist";
+    const message = extractErrorMessage(res?.errors?.[0]) || "Couldn't add to wishlist";
     toast.show(message, { type: "error" });
   };
 
@@ -1058,28 +832,13 @@ export default function SearchTab() {
       toast.show("Missing card id", { type: "error" });
       return;
     }
-    const variation = resolveVariation(card);
-    const variables = { cardId, variation, quantity: 1 };
-
-    let res = await addToCollection({ variables });
+    const variation = quickAddVariation(card);
+    const res = await addToCollection({ variables: { cardId, variation, quantity: 1 } });
     if (collectionSuccess(res)) {
-      toast.show("Added to collection", { type: "success" });
+      toast.show(addedMessage(card, variation, "collection"), { type: "success" });
       return;
     }
-
-    const err = res?.errors?.[0];
-    if (isForeignKeyConstraintError(err)) {
-      const hydrated = await hydrateCardById(cardId, variation);
-      if (hydrated) {
-        res = await addToCollection({ variables });
-        if (collectionSuccess(res)) {
-          toast.show("Added to collection", { type: "success" });
-          return;
-        }
-      }
-    }
-
-    const message = extractErrorMessage(err) || "Couldn't add to collection";
+    const message = extractErrorMessage(res?.errors?.[0]) || "Couldn't add to collection";
     toast.show(message, { type: "error" });
   };
 
@@ -1140,15 +899,9 @@ export default function SearchTab() {
           )
         }
         renderItem={({ item }) => {
-          const best = getBestPrice(item?.prices || []);
-          const avg = computeAveragePrice(best);
-
           return (
             <CardTile
               item={item}
-              bestPrice={best}
-              averagePrice={avg}
-              averagePriceFormatted={formatGBP(avg)}
               onAddToWishlist={onAddToWishlist}
               onAddToCollection={onAddToCollection}
               onPress={async () => {
@@ -1162,8 +915,6 @@ export default function SearchTab() {
                     number: String(item.number ?? ""),
                     setName: item.setName ?? "",
                     image: item.image ?? "",
-                    prices: JSON.stringify(item?.prices || []),
-                    pricing: JSON.stringify(item?.prices || []),
                   },
                 });
               }}
