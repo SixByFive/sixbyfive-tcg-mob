@@ -14,81 +14,11 @@
 // - Hint pill: "Long press to edit" (only shows when canEditStatus)
 
 import { Ionicons } from "@expo/vector-icons";
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { COLORS } from "../../theme/colors";
 import { normalizeImageUrl } from "../../utils/cards";
 import CardImage from "../common/CardImage";
-
-/* =================== Price helpers (COPIED from CollectionCardTile) =================== */
-
-// Normalize a single row into a consistent shape.
-function normalizePriceRow(p) {
-  if (!p || typeof p !== "object") return null;
-  const provider =
-    (p.provider ?? p.source ?? "").toString().toLowerCase() || null;
-  const variant =
-    (p.variant ?? p.variation ?? "").toString().toLowerCase() || null;
-
-  // Prefer pre-converted GBP if present; otherwise keep mid/market.
-  const gbp = Number.isFinite(p?.gbp) ? Number(p.gbp) : null;
-  const mid = Number.isFinite(p?.mid)
-    ? Number(p.mid)
-    : Number.isFinite(p?.market)
-      ? Number(p.market)
-      : null;
-
-  const low = Number.isFinite(p?.low) ? Number(p.low) : null;
-  const high = Number.isFinite(p?.high) ? Number(p.high) : null;
-  const currency = p?.currency ?? (gbp != null ? "GBP" : null);
-  const updatedAt = p?.updatedAt ?? p?.lastUpdated ?? null;
-
-  return {
-    provider,
-    variant,
-    gbp,
-    mid,
-    low,
-    high,
-    currency,
-    updatedAt,
-    _raw: p,
-  };
-}
-
-// Fold shapes into an array we can evaluate.
-function collectPriceRows(item) {
-  const rows = [];
-  const a = Array.isArray(item?.prices) ? item.prices : null;
-  const b = Array.isArray(item?.pricing) ? item.pricing : null;
-  const c =
-    item?.priceLatest && !Array.isArray(item.priceLatest)
-      ? [item.priceLatest]
-      : null;
-
-  if (a) rows.push(...a);
-  if (b) rows.push(...b);
-  if (c) rows.push(...c);
-
-  return rows.map(normalizePriceRow).filter(Boolean);
-}
-
-// Pick a single best overall row:
-// 1) Prefer rows that have GBP
-// 2) Among those, prefer the most recently updated (by updatedAt)
-// 3) Else, take the first available row
-function pickBestOverall(rows) {
-  if (!rows?.length) return null;
-  const gbpRows = rows.filter((r) => typeof r.gbp === "number");
-  const list = gbpRows.length ? gbpRows : rows;
-
-  const dated = list.filter((r) => !!r.updatedAt);
-  if (dated.length) {
-    dated.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
-    return dated[0];
-  }
-  return list[0];
-}
 
 /* =================== Price UI (COPIED from CollectionCardTile) =================== */
 
@@ -203,7 +133,7 @@ function statusTone(status) {
 /* =================== Component =================== */
 
 export default function WishlistCardTile({
-  item = {}, // { id, name, setName, number, image, prices/pricing/priceLatest, _wishlist? }
+  item = {}, // an entryItem (utils/entryItem) with _wishlist
   onView,
   onMoveToCollection,
   onRemoveFromWishlist,
@@ -217,12 +147,6 @@ export default function WishlistCardTile({
   const canEditStatus =
     typeof onUpdateWishlistEntry === "function" &&
     !!String(item?.id ?? item?._wishlist?.cardId ?? "").trim();
-
-  // Compute best price once, same algorithm as CollectionCardTile.
-  const bestPriceRow = useMemo(() => {
-    const rows = collectPriceRows(item);
-    return pickBestOverall(rows);
-  }, [item]);
 
   const [statusModalOpen, setStatusModalOpen] = useState(false);
   const [savingStatus, setSavingStatus] = useState(false);
@@ -258,6 +182,7 @@ export default function WishlistCardTile({
       setSavingStatus(true);
       try {
         await onUpdateWishlistEntry({
+          entryId: item?._wishlist?.entryId,
           cardId,
           variation,
           status: next || null,
@@ -287,6 +212,7 @@ export default function WishlistCardTile({
           <View style={styles.cardImageWrap}>
             <CardImage
               uri={imageUri}
+              fallbackUri={item?.fallbackImage}
               name={item?.name}
               cardId={item?.id ?? item?._wishlist?.cardId}
               style={styles.cardImage}
@@ -315,8 +241,8 @@ export default function WishlistCardTile({
 
             {/* Variation pill (top-right) */}
             <View style={styles.variationPill} pointerEvents="none">
-              <Text style={styles.variationText}>
-                {variationLabel(variation)}
+              <Text style={styles.variationText} numberOfLines={1}>
+                {item?.variantLabel}
               </Text>
             </View>
 
@@ -348,7 +274,7 @@ export default function WishlistCardTile({
 
             {/* Price pill (matches CollectionCardTile) */}
             <View style={{ marginTop: 8 }}>
-              <PricePillInline priceRow={bestPriceRow} />
+              <PricePillInline priceRow={item?.priceRow} />
             </View>
           </View>
         </Pressable>
@@ -442,24 +368,6 @@ export default function WishlistCardTile({
 }
 
 /* ---------------- helpers ---------------- */
-
-function variationLabel(v) {
-  const k = String(v || "")
-    .toLowerCase()
-    .replace(/[\s_-]/g, "");
-  if (
-    k === "reverse" ||
-    k === "reverseholo" ||
-    k === "reverseholofoil" ||
-    k === "rev"
-  )
-    return "Reverse";
-  if (k === "holo" || k === "holofoil" || k === "foil") return "Holo";
-  if (k === "normal" || k === "nonholo" || k === "nonfoil") return "Normal";
-  return v || "Normal";
-}
-
-/* ---------------- Icon-only button ---------------- */
 
 function IconButton({
   icon,
@@ -565,6 +473,7 @@ const styles = StyleSheet.create({
 
   // Variation pill (top-right)
   variationPill: {
+    maxWidth: "46%", // a stamped variant has a long name, and the status badge sits to the left
     position: "absolute",
     right: 8,
     top: 8,

@@ -16,12 +16,13 @@ import {
   View,
 } from "react-native";
 import Constants from "expo-constants";
-import { clearToken, getToken } from "../../lib/auth";
+import { getToken } from "../../lib/auth";
+import { signOut } from "../../lib/session";
 
 const _extra = Constants.expoConfig?.extra || {};
 const _devMode = !!_extra.EXPO_PUBLIC_DEV_MODE;
 const _prodGql = _extra.EXPO_PUBLIC_GRAPHQL_ENDPOINT || process.env.EXPO_PUBLIC_GRAPHQL_ENDPOINT || "";
-const _devGql = _extra.EXPO_PUBLIC_GRAPHQL_ENDPOINT_LOCAL || _prodGql;
+const _devGql = devUrl(_extra.EXPO_PUBLIC_GRAPHQL_ENDPOINT_LOCAL) || _prodGql;
 const BASE_URL = (_devMode ? _devGql : _prodGql).replace(/\/graphql\/?$/, "");
 
 import PageHeader from "../../components/common/PageHeader";
@@ -35,6 +36,7 @@ import SaleTradeTab from "../../components/profile/tabs/SaleTradeTab";
 import WishlistTab from "../../components/profile/tabs/WishlistTab";
 import useToast from "../../hooks/useToast";
 import { COLORS } from "../../theme/colors";
+import { devUrl } from "../../utils/devHost";
 
 const avatarPlaceholder = (nameOrUsername) =>
   `https://ui-avatars.com/api/?name=${encodeURIComponent(
@@ -136,7 +138,7 @@ export default function ProfileTab() {
   }, [refetch]);
 
   const handleLogout = useCallback(async () => {
-    await clearToken();
+    await signOut();
     router.replace("/auth");
   }, [router]);
 
@@ -158,7 +160,6 @@ export default function ProfileTab() {
     trades: me?.stats?.trades ?? me?.tradesCount ?? 0,
     sales: me?.stats?.sales ?? me?.salesCount ?? 0,
   };
-  const cardsPreview = Array.isArray(me?.cardsPreview) ? me.cardsPreview : [];
   // Normalise listings into the {id, name, image, listingKind, cardId} shape
   // SaleTradeTab renders. Bulk lots use the listing title and no card image.
   const toListingTile = (l) => ({
@@ -323,7 +324,6 @@ export default function ProfileTab() {
         {tab === "cards" && (
           <CardsTab
             title="Your Cards"
-            cards={cardsPreview}
             onOpenCard={(c) =>
               router.push({
                 pathname: "/card/[id]",
@@ -333,7 +333,7 @@ export default function ProfileTab() {
                   setName: c.setName ?? "",
                   number: String(c.number ?? ""),
                   image: c.image ?? "",
-                  prices: JSON.stringify(c.prices || []),
+                  variation: c.variation ?? "",
                 },
               })
             }
@@ -351,7 +351,6 @@ export default function ProfileTab() {
 
         {tab === "wishlist" && (
           <WishlistTab
-            items={me?.wishlistPreview ?? []}
             username={me?.username}
             onBrowse={() => router.push("/(tabs)/search")}
             onOpenCard={(card) =>
@@ -363,7 +362,7 @@ export default function ProfileTab() {
                   setName: card.setName ?? "",
                   number: String(card.number ?? ""),
                   image: card.image ?? "",
-                  prices: JSON.stringify(card.prices || []),
+                  variation: card.variation ?? "",
                 },
               })
             }

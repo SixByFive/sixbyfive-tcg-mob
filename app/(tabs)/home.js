@@ -325,7 +325,7 @@ export default function Home() {
       </View>
 
       {/* Verify banner */}
-      {user && user.emailVerified === false && <VerificationBanner />}
+      {user && user.emailVerified === false && <VerificationBanner onVerified={refetch} />}
 
       {/* HUB */}
       <View style={styles.hubCard}>

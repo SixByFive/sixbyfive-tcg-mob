@@ -15,6 +15,7 @@ import { useQuery, useMutation } from "@apollo/client";
 
 import PageHeaderBackSimple from "../../components/common/PageHeaderBackSimple";
 import { COLORS } from "../../theme/colors";
+import { isStoreSource, storeName } from "../../utils/storePlans";
 import {
   MySubscriptionDocument,
   SubscriptionPortalDocument,
@@ -89,6 +90,9 @@ export default function ManageSubscription() {
   const price = sub?.plan?.price
     ? `£${Number(sub.plan.price).toFixed(2)}/${sub.plan.interval === "year" ? "yr" : "mo"}`
     : null;
+
+  const fromStore = isStoreSource(sub?.source);
+  const handleStore = () => Linking.openURL(sub.manageUrl).catch(() => setError("Could not open the store."));
 
   const handlePortal = async () => {
     if (!portalUrl) return;
@@ -217,7 +221,13 @@ export default function ManageSubscription() {
               </Text>
             </Pressable>
 
-            {portalUrl && (
+            {fromStore && sub.manageUrl && (
+              <Pressable style={styles.secondaryBtn} onPress={handleStore}>
+                <Text style={styles.secondaryText}>Manage in {storeName(sub.source)} ↗</Text>
+              </Pressable>
+            )}
+
+            {portalUrl && !fromStore && (
               <Pressable
                 style={styles.secondaryBtn}
                 onPress={handlePortal}
@@ -231,7 +241,7 @@ export default function ManageSubscription() {
               </Pressable>
             )}
 
-            {sub && isActive && !isCancelling && (
+            {sub && isActive && !isCancelling && !fromStore && (
               <Pressable
                 style={[styles.secondaryBtn, styles.dangerBtn]}
                 onPress={handleCancel}
@@ -245,7 +255,7 @@ export default function ManageSubscription() {
               </Pressable>
             )}
 
-            {sub && isCancelling && (
+            {sub && isCancelling && !fromStore && (
               <Pressable
                 style={styles.secondaryBtn}
                 onPress={handleResume}
@@ -263,8 +273,9 @@ export default function ManageSubscription() {
           </View>
 
           <Text style={styles.smallPrint}>
-            Billing is handled by Stripe. Use the billing portal to update
-            payment methods, download invoices, or manage VAT details.
+            {fromStore
+              ? `Billing is handled by ${storeName(sub.source)}. Cancel, change your payment method or see receipts there.`
+              : "Billing is handled by Stripe. Use the billing portal to update payment methods, download invoices, or manage VAT details."}
           </Text>
         </ScrollView>
       )}

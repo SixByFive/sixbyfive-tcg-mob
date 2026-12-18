@@ -3,7 +3,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useMeQuery } from "../../hooks/useMeQuery";
 import { Tabs, useRouter } from "expo-router";
 import { useEffect, useRef } from "react";
-import { clearToken } from "../../lib/auth";
+import { signOut } from "../../lib/session";
 import { FEATURES } from "../../lib/features";
 import { COLORS } from "../../theme/colors";
 
@@ -46,7 +46,7 @@ export default function TabsLayout() {
 
     (async () => {
       try {
-        await clearToken();
+        await signOut();
       } catch (e) {
         console.warn("Failed to clear auth token after auth error", e);
       }

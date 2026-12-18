@@ -23,7 +23,7 @@
       },
       "softwareKeyboardLayoutMode": "resize",
       "package": "com.sixbyfive.sbftcgmobile",
-      "permissions": ["NOTIFICATIONS", "CAMERA"],
+      "permissions": ["NOTIFICATIONS", "CAMERA", "com.android.vending.BILLING"],
       "intentFilters": [
         {
           "action": "VIEW",
@@ -89,7 +89,10 @@
       "EXPO_PUBLIC_GRAPHQL_ENDPOINT": "https://backendtcg.sixbyfive.com/graphql",
       "EXPO_PUBLIC_ASSET_BASE_URL": "https://backendtcg.sixbyfive.com",
       "EXPO_PUBLIC_SOCKET_URL": "https://backendtcg.sixbyfive.com",
-      "EXPO_PUBLIC_DEV_MODE": false,
+      "EXPO_PUBLIC_DEV_MODE": true,
+      "EXPO_PUBLIC_REVENUECAT_ANDROID_KEY": "goog_DTWamVDjoMbWlTyhrwZsyyeNSQz",
+      "EXPO_PUBLIC_REVENUECAT_IOS_KEY": "",
+      "EXPO_PUBLIC_REVENUECAT_TEST_KEY": "test_vtdEckruYdVPNEaNcorOKeWvAXn",
 
       "EXPO_PUBLIC_GRAPHQL_ENDPOINT_LOCAL": "http://10.0.2.2:4010/graphql",
 

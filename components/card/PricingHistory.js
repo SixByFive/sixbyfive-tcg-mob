@@ -1,29 +1,12 @@
 // components/card/PricingHistory.js
-// NOTE: no structural changes; just keeps your latest wording.
-// We rely on the hook to always provide an array (possibly 1–2 points from rollup).
+// The chosen variant's price history: range pills, the changes over 7, 30 and 90 days, and the latest daily points.
 
-import React, { useMemo } from "react";
+import React from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import { COLORS } from "../../theme/colors";
-
-function fmtGBP(v, currency) {
-  if (v == null || Number.isNaN(v)) return "—";
-  const ccy = currency || "GBP";
-  try {
-    return new Intl.NumberFormat("en-GB", { style: "currency", currency: ccy, maximumFractionDigits: 2 }).format(Number(v));
-  } catch {
-    return `£${Number(v).toFixed(2)}`;
-  }
-}
-
-function pickValue(p) {
-  if (typeof p?.market === "number") return { v: p.market, k: "market" };
-  if (typeof p?.gbp === "number")    return { v: p.gbp,    k: "gbp"    };
-  if (typeof p?.mid === "number")    return { v: p.mid,    k: "mid"    };
-  if (typeof p?.low === "number")    return { v: p.low,    k: "low"    };
-  if (typeof p?.high === "number")   return { v: p.high,   k: "high"   };
-  return { v: null, k: null };
-}
+import { pickPointValue, signedGbp } from "../../utils/priceHistory";
+import { formatGBP } from "../../utils/variantPrices";
+import { PRICE_RANGES } from "./usePriceHistory";
 
 function RangePill({ label, active, onPress }) {
   return (
@@ -33,56 +16,71 @@ function RangePill({ label, active, onPress }) {
   );
 }
 
-export default function PricingHistory({ history, range, onChangeRange, loading, error }) {
+function Badge({ label, change, changePct }) {
+  const value = change ?? 0;
+  const color = value > 0.004 ? "#4ade80" : value < -0.004 ? "#f87171" : COLORS.textMuted;
+  const pct = changePct == null ? "" : ` (${changePct > 0 ? "+" : ""}${changePct.toFixed(1)}%)`;
+  return (
+    <View style={styles.badge}>
+      <Text style={styles.badgeLabel}>{label}</Text>
+      <Text style={[styles.badgeValue, { color }]}>
+        {change == null ? "" : signedGbp(change)}
+        {pct}
+      </Text>
+    </View>
+  );
+}
+
+function formatDay(value) {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString("en-GB", { year: "numeric", month: "short", day: "2-digit" });
+}
+
+export default function PricingHistory({ history, rollups, range, onChangeRange, loading, error }) {
   const rows = Array.isArray(history) ? history : [];
-  const latest = rows.length ? rows[rows.length - 1] : null;
-  const latestValue = useMemo(() => (latest ? pickValue(latest) : { v: null, k: null }), [latest]);
+  const badges = Array.isArray(rollups) ? rollups : [];
+  const recent = rows.slice(-6).reverse(); // newest first
 
   return (
     <View style={styles.wrap}>
       <View style={styles.headerRow}>
         <Text style={styles.title}>Price history</Text>
         <View style={styles.pills}>
-          {["7D", "30D", "90D", "1Y"].map((lbl) => (
-            <RangePill key={lbl} label={lbl} active={String(range) === lbl} onPress={() => onChangeRange?.(lbl)} />
+          {PRICE_RANGES.map((label) => (
+            <RangePill key={label} label={label} active={range === label} onPress={() => onChangeRange?.(label)} />
           ))}
         </View>
       </View>
 
       {loading ? (
-        <View style={styles.centerRow}><ActivityIndicator color={COLORS.accent} /></View>
+        <View style={styles.centerRow}>
+          <ActivityIndicator color={COLORS.accent} />
+        </View>
       ) : error ? (
         <View style={styles.centerRow}>
-          <Text style={{ color: COLORS.error, textAlign: "center" }}>
-            {typeof error === "string" ? error : "Could not load price history"}
-          </Text>
+          <Text style={{ color: COLORS.error, textAlign: "center" }}>{error}</Text>
         </View>
       ) : rows.length === 0 ? (
         <View style={styles.centerRow}>
-          <Text style={{ color: COLORS.textMuted }}>Pricing history is currently being collected</Text>
+          <Text style={{ color: COLORS.textMuted }}>No price history for this variant yet</Text>
         </View>
       ) : (
         <>
-          <View style={styles.sparklineBox}>
-            <Text style={styles.sparklineNote}>
-              {rows.length} points • latest: {fmtGBP(latestValue.v, latest?.currency)}
-            </Text>
-          </View>
+          {badges.length > 0 && (
+            <View style={styles.badgeRow}>
+              {badges.map((badge) => (
+                <Badge key={badge.label} {...badge} />
+              ))}
+            </View>
+          )}
           <View style={styles.list}>
-            {rows.slice(-6).map((p, idx) => {
-              const { v, k } = pickValue(p);
-              const date = p._t ? new Date(p._t) : null;
-              const ds = date
-                ? date.toLocaleDateString("en-GB", { year: "numeric", month: "short", day: "2-digit" })
-                : (p.updatedAt && String(p.updatedAt)) || "—";
-              return (
-                <View key={`${p._t || idx}`} style={styles.row}>
-                  <Text style={styles.rowDate}>{ds}</Text>
-                  <Text style={styles.rowVal}>{fmtGBP(v, p.currency)}</Text>
-                  <Text style={styles.rowMeta}>{k || ""}</Text>
-                </View>
-              );
-            })}
+            {recent.map((point, index) => (
+              <View key={`${point.date}-${index}`} style={styles.row}>
+                <Text style={styles.rowDate}>{formatDay(point.date)}</Text>
+                <Text style={styles.rowVal}>{formatGBP(pickPointValue(point))}</Text>
+              </View>
+            ))}
           </View>
         </>
       )}
@@ -100,11 +98,12 @@ const styles = StyleSheet.create({
   pillText: { color: COLORS.textMuted, fontSize: 12, fontWeight: "700" },
   pillTextActive: { color: "#fff" },
   centerRow: { paddingVertical: 12, alignItems: "center", justifyContent: "center" },
-  sparklineBox: { height: 56, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: COLORS.border, backgroundColor: COLORS.background, alignItems: "center", justifyContent: "center", marginTop: 8, marginBottom: 8 },
-  sparklineNote: { color: COLORS.textMuted, fontSize: 12 },
+  badgeRow: { flexDirection: "row", gap: 8, marginTop: 10, marginBottom: 4 },
+  badge: { flex: 1, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: COLORS.border, backgroundColor: COLORS.background, padding: 8 },
+  badgeLabel: { color: COLORS.textMuted, fontSize: 11, fontWeight: "700" },
+  badgeValue: { fontSize: 12, fontWeight: "800", marginTop: 2 },
   list: { marginTop: 4 },
   row: { flexDirection: "row", alignItems: "center", paddingVertical: 6, gap: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: COLORS.border },
   rowDate: { flex: 1, color: COLORS.textMuted, fontSize: 12 },
   rowVal: { color: COLORS.text, fontWeight: "800" },
-  rowMeta: { color: COLORS.textMuted, fontSize: 12 },
 });

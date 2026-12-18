@@ -5,10 +5,10 @@ import { StyleSheet, View } from "react-native";
 import { COLORS } from "../../theme/colors";
 import CardImage from "../common/CardImage";
 
-export default function CardImageBlock({ imageUri, name, cardId }) {
+export default function CardImageBlock({ imageUri, fallbackUri, name, cardId }) {
   return (
     <View style={styles.imageWrap}>
-      <CardImage uri={imageUri} name={name} cardId={cardId} style={styles.image} />
+      <CardImage uri={imageUri} fallbackUri={fallbackUri} name={name} cardId={cardId} style={styles.image} />
     </View>
   );
 }

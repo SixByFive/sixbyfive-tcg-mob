@@ -1,9 +1,11 @@
 // utils/cards.js
 
-// unchanged
+// A picture link that already names a file (the catalog's end in large.webp) is used as it is: adding to it would ask the
+// image host for a file that does not exist, and it remembers that answer for a year. An extension-less TCGdex link
+// still needs its size added.
 export function normalizeImageUrl(url) {
   if (!url) return null;
-  return url.endsWith("/high.webp") ? url : `${url}/high.webp`;
+  return /\.(webp|png|jpe?g|gif)(\?.*)?$/i.test(url) ? url : `${url}/high.webp`;
 }
 
 // unchanged

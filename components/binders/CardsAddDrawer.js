@@ -1,6 +1,6 @@
 // components/binders/CardsAddDrawer.js
 
-import { gql, useLazyQuery, useQuery } from "@apollo/client";
+import { gql, useQuery } from "@apollo/client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -19,6 +19,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { COLORS } from "../../theme/colors";
+import { searchCards } from "../../utils/catalogApi";
 
 import CardSelectableTile from "../card/CardSelectableTile";
 import SelectBar from "../common/SelectBar";
@@ -34,165 +35,11 @@ const GRABBER_AREA_ESTIMATE = 24; // fallback if not measured precisely
 
 /* ----------------------- helpers ----------------------- */
 
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CODE_RE = /^[a-z]{2,4}\d{1,4}-[0-9a-z]{2,6}$/i; // e.g. sv05-052, swsh9-123
-function looksLikeCardCode(v) {
-  if (typeof v !== "string") return false;
-  const s = v.trim();
-  return CODE_RE.test(s) && !UUID_RE.test(s);
-}
-function firstTruthy(arr) {
-  for (let i = 0; i < arr.length; i += 1) {
-    const v = arr[i];
-    if (v !== undefined && v !== null && String(v).trim() !== "") return v;
-  }
-  return undefined;
-}
-function extractCardCode(obj) {
-  if (!obj || typeof obj !== "object") return undefined;
-  const candidates = [
-    obj.card && obj.card.id,
-    obj.card && obj.card.code,
-    obj.code,
-    obj.cardCode,
-    obj.cardId, // some backends return the code here
-    obj.variant && obj.variant.code,
-    obj.variant && looksLikeCardCode(obj.variant.id)
-      ? obj.variant.id
-      : undefined,
-    obj.card && looksLikeCardCode(obj.card.id) ? obj.card.id : undefined,
-    looksLikeCardCode(obj.id) ? obj.id : undefined,
-  ];
-  for (let i = 0; i < candidates.length; i += 1) {
-    const c = candidates[i];
-    if (looksLikeCardCode(c)) return String(c).trim();
-  }
-  return undefined;
-}
-function toArray(input) {
-  if (!input) return [];
-  if (Array.isArray(input)) return input;
-  if (Array.isArray(input.edges))
-    return input.edges.map((e) => e && (e.node || e)).filter(Boolean);
-  if (Array.isArray(input.nodes)) return input.nodes.filter(Boolean);
-  if (Array.isArray(input.items)) return input.items.filter(Boolean);
-  if (Array.isArray(input.results)) return input.results.filter(Boolean);
-  if (Array.isArray(input.entries)) return input.entries.filter(Boolean);
-  const keys = Object.keys(input || {});
-  for (let i = 0; i < keys.length; i += 1) {
-    const v = input[keys[i]];
-    if (Array.isArray(v)) return v.filter(Boolean);
-    if (v && typeof v === "object") {
-      if (Array.isArray(v.edges))
-        return v.edges.map((e) => e && (e.node || e)).filter(Boolean);
-      if (Array.isArray(v.nodes)) return v.nodes.filter(Boolean);
-      if (Array.isArray(v.cards)) return v.cards.filter(Boolean);
-    }
-  }
-  return [];
-}
-
-/* ---------- image helpers (TCGdex → PokemonTCG fallbacks built from code) ---------- */
-function forceHttps(url) {
-  if (!url || typeof url !== "string") return null;
-  return url.replace(/^http:\/\//i, "https://");
-}
-function isAbs(url) {
-  return /^https?:\/\//i.test(url || "");
-}
-function parseCardCodeId(code) {
-  if (typeof code !== "string") return { setCode: null, number: null };
-  const [setCodeRaw, ...rest] = code.split("-");
-  const setCode = (setCodeRaw || "").trim();
-  const number = rest.join("-").trim() || null;
-  return { setCode: setCode || null, number };
-}
-function inferEraFromSetCode(code) {
-  const c = (code || "").toLowerCase().replace(/\s+/g, "");
-  const m = c.match(/^[a-z]+/);
-  return m ? m[0] : null; // "sv" from "sv05"
-}
-function tcgdexFromParts(setCode, number, era = null, quality = "high") {
-  if (!setCode || !number) return null;
-  const eraSlug = (era || inferEraFromSetCode(setCode) || "")
-    .toLowerCase()
-    .replace(/[^a-z]/g, "");
-  const numPadded = String(number).replace(/^0+/, "").padStart(3, "0");
-  if (!eraSlug) return null;
-  return `https://assets.tcgdex.net/en/${eraSlug}/${setCode}/${numPadded}/${quality}.webp`;
-}
-function pokemontcgFromParts(setCode, number, hires = true) {
-  if (!setCode || !number) return null;
-  const n = String(number).replace(/^0+/, "");
-  const suffix = hires ? "_hires" : "";
-  return `https://images.pokemontcg.io/${setCode}/${n}${suffix}.png`;
-}
-function buildImageCandidatesFromCode(code, explicitImage) {
-  const out = [];
-  if (explicitImage && isAbs(explicitImage))
-    out.push(forceHttps(explicitImage));
-
-  const { setCode, number } = parseCardCodeId(code);
-  if (setCode && number) {
-    const era = inferEraFromSetCode(setCode);
-    const dHigh = tcgdexFromParts(setCode, number, era, "high");
-    const dLow = tcgdexFromParts(setCode, number, era, "low");
-    if (dHigh) out.push(dHigh);
-    if (dLow) out.push(dLow);
-
-    const pHires = pokemontcgFromParts(setCode, number, true);
-    const pStd = pokemontcgFromParts(setCode, number, false);
-    if (pHires) out.push(pHires);
-    if (pStd) out.push(pStd);
-  }
-
-  const seen = new Set();
-  const list = out
-    .map(forceHttps)
-    .filter(Boolean)
-    .filter((u) => {
-      const k = String(u || "");
-      if (!k || seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
-
-  const tcgdexFirst =
-    list.find((u) => u.includes("assets.tcgdex.net")) || list[0] || "";
-  return [tcgdexFirst, ...list.filter((u) => u !== tcgdexFirst)];
-}
-
-/* Normalize a generic card-ish object into { id: <code>, name, image } */
-function normalizeCard(obj) {
-  if (!obj) return null;
-  const code = extractCardCode(obj);
-  if (!code) return null;
-
-  const name =
-    firstTruthy([
-      obj.name,
-      obj.card && obj.card.name,
-      obj.title,
-      obj.cardTitle,
-    ]) || "";
-
-  const rawImage =
-    firstTruthy([
-      obj.image,
-      obj.imageUrl,
-      obj.card && obj.card.image,
-      obj.images && obj.images.small,
-      obj.images && obj.images.large,
-      obj.thumbnail,
-      obj.thumb,
-      obj.variant && obj.variant.image,
-    ]) || "";
-
-  const candidates = buildImageCandidatesFromCode(code, rawImage);
-  const image = candidates[0] || rawImage || "";
-
-  return { ...obj, id: code, name, image };
+/** A catalog card (or a collection entry's) as the picker shows it. Null when there is no id. */
+function tileOf(card, cardId) {
+  const id = String(card?.id ?? cardId ?? "").trim();
+  if (!id) return null;
+  return { id, name: card?.name ?? "", image: card?.images?.small ?? card?.images?.large ?? "" };
 }
 
 /* ----------------------- GraphQL: COLLECTION ----------------------- */
@@ -220,108 +67,6 @@ const MY_COLLECTION_APP = gql`
   }
 `;
 
-/* ----------------------- GraphQL: SEARCH (robust) ----------------------- */
-
-const FALLBACK_SEARCH_CONNECTION = gql`
-  query SearchCards_Safe($input: CardSearchInput!) {
-    searchCards(input: $input) {
-      total
-      items {
-        id
-        cardId
-        name
-        number
-        setCode
-        rarity
-        images { small large }
-        set { code name }
-        latestPrices { variation gbp market updatedAt }
-      }
-    }
-  }
-`;
-
-function resolveDoc(preferredKeys, fallbackDoc) {
-  try {
-    const docs = require("../../graphql/documents");
-    for (const k of preferredKeys) {
-      const d = docs?.[k];
-      if (d && typeof d === "object" && d.kind === "Document") return d;
-    }
-  } catch (_) {}
-  try {
-    const temp = require("../../graphql/binders");
-    for (const k of preferredKeys) {
-      const d = temp?.[k];
-      if (d && typeof d === "object" && d.kind === "Document") return d;
-    }
-  } catch (_) {}
-  return fallbackDoc || null;
-}
-
-const SEARCH_CONNECTION_DOC = resolveDoc(
-  [
-    "SEARCH_CARDS_CONNECTION_SAFE",
-    "SearchCardsConnectionDocument",
-    "SearchCardsDocument",
-    "CardsSearchDocument",
-  ],
-  FALLBACK_SEARCH_CONNECTION,
-);
-
-const HAS_SEARCH_GQL = !!(
-  SEARCH_CONNECTION_DOC && SEARCH_CONNECTION_DOC.kind === "Document"
-);
-
-function normalizeSearch(data) {
-  const root =
-    (data &&
-      (data.searchCardsConnection || data.searchCards || data.cardsSearch)) ||
-    data ||
-    [];
-  return toArray(root).map(normalizeCard).filter(Boolean);
-}
-
-/* ----------------------- search variable helpers ----------------------- */
-
-const SEARCH_KEY_CANDIDATES = ["name", "query", "term", "text"];
-const SEARCH_PAGE_KEY_CANDIDATES = ["limit", "first"]; // your backend uses limit, keep fallback
-
-function pickGqlErrorMessage(err) {
-  if (!err) return "";
-  const first = err?.graphQLErrors?.[0]?.message;
-  return String(first || err.message || "");
-}
-
-function isUnknownInputFieldError(message, fieldName) {
-  const m = (message || "").toLowerCase();
-  const f = String(fieldName || "").toLowerCase();
-  return (
-    m.includes(`field "${f}" is not defined`) ||
-    (m.includes("unknown field") && m.includes(`"${f}"`)) ||
-    (m.includes("input") && m.includes(`"${f}"`) && m.includes("not defined"))
-  );
-}
-
-function suggestsField(message, suggestedName) {
-  const m = (message || "").toLowerCase();
-  const s = String(suggestedName || "").toLowerCase();
-  return m.includes("did you mean") && m.includes(`"${s}"`);
-}
-
-function buildSearchVariables(q, searchKey, pageKey) {
-  const cleaned = String(q || "").trim();
-  const safeSearchKey = searchKey || "name";
-  const safePageKey = pageKey || "limit";
-
-  return {
-    input: {
-      [safeSearchKey]: cleaned,
-      [safePageKey]: SEARCH_LIMIT,
-    },
-  };
-}
-
 /* ------------------------------ component ------------------------------ */
 
 export default function AddCardsDrawer({
@@ -338,10 +83,6 @@ export default function AddCardsDrawer({
   const [tab, setTab] = useState("collection");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(new Set());
-  const [manual, setManual] = useState("");
-
-  const [searchKeyIndex, setSearchKeyIndex] = useState(0);
-  const [pageKeyIndex, setPageKeyIndex] = useState(0);
 
   const insets = useSafeAreaInsets();
 
@@ -418,21 +159,13 @@ export default function AddCardsDrawer({
   const myCollection = useMemo(() => {
     if (!shouldFetchCollection)
       return Array.isArray(collection) ? collection : [];
-    const rows = Array.isArray(collData?.myCollection)
-      ? collData.myCollection
-      : toArray(collData?.myCollection);
-
-    return rows
-      .map((entry) => {
-        const code = extractCardCode({ id: entry?.card?.id ?? entry?.cardId });
-        if (!code) return null;
-        const name = entry?.card?.name ?? "";
-        const rawImage = entry?.card?.images?.small ?? entry?.card?.images?.large ?? entry?.card?.image ?? "";
-        const candidates = buildImageCandidatesFromCode(code, rawImage);
-        const image = candidates[0] || rawImage || "";
-        return { id: code, name, image, _collection: entry };
-      })
-      .filter(Boolean);
+    // one tile a card, however many variants of it are owned
+    const tiles = new Map();
+    for (const entry of collData?.myCollection ?? []) {
+      const tile = tileOf(entry?.card, entry?.cardId);
+      if (tile && !tiles.has(tile.id)) tiles.set(tile.id, { ...tile, _collection: entry });
+    }
+    return Array.from(tiles.values());
   }, [shouldFetchCollection, collection, collData]);
 
   const derivedOwnedSet = useMemo(() => {
@@ -442,140 +175,42 @@ export default function AddCardsDrawer({
 
   /* ------------------------------ data: search ------------------------------ */
 
-  const shouldSelfSearch = typeof search === "undefined" && HAS_SEARCH_GQL;
-
-  const [
-    runSearch,
-    {
-      data: searchData,
-      loading: searchLoading,
-      error: searchError,
-      called,
-      networkStatus,
-    },
-  ] = useLazyQuery(SEARCH_CONNECTION_DOC, {
-    fetchPolicy: "cache-and-network",
-    notifyOnNetworkStatusChange: true,
-  });
-
-  const lastFiredRef = useRef("");
-  const lastKeyIndexRef = useRef(0);
-  const lastPageKeyIndexRef = useRef(0);
+  const [found, setFound] = useState([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState("");
 
   useEffect(() => {
-    if (!visible || !shouldSelfSearch) return;
-    if (tab !== "search") return;
-
-    const q = (query || "").trim();
-    if (q.length < SEARCH_MIN_CHARS) return;
-
-    const t = setTimeout(() => {
-      if (
-        lastFiredRef.current === q &&
-        lastKeyIndexRef.current === searchKeyIndex &&
-        lastPageKeyIndexRef.current === pageKeyIndex
-      ) {
-        return;
+    const q = query.trim();
+    if (!visible || tab !== "search" || typeof search !== "undefined" || q.length < SEARCH_MIN_CHARS) {
+      setFound([]);
+      setSearching(false);
+      setSearchError("");
+      return undefined;
+    }
+    const controller = new AbortController();
+    setSearching(true);
+    const timer = setTimeout(async () => {
+      try {
+        const page = await searchCards({ name: q, limit: SEARCH_LIMIT, signal: controller.signal });
+        setFound(page.items.map((card) => tileOf(card)).filter(Boolean));
+        setSearchError("");
+      } catch (e) {
+        if (controller.signal.aborted) return;
+        setFound([]);
+        setSearchError(e?.message || "Unknown error");
       }
-
-      lastFiredRef.current = q;
-      lastKeyIndexRef.current = searchKeyIndex;
-      lastPageKeyIndexRef.current = pageKeyIndex;
-
-      const searchKey = SEARCH_KEY_CANDIDATES[searchKeyIndex] || "name";
-      const pageKey = SEARCH_PAGE_KEY_CANDIDATES[pageKeyIndex] || "limit";
-      const variables = buildSearchVariables(q, searchKey, pageKey);
-
-      runSearch({ variables });
+      setSearching(false);
     }, SEARCH_DEBOUNCE_MS);
-
-    return () => clearTimeout(t);
-  }, [
-    visible,
-    tab,
-    query,
-    shouldSelfSearch,
-    runSearch,
-    searchKeyIndex,
-    pageKeyIndex,
-  ]);
-
-  useEffect(() => {
-    if (!searchError) return;
-    if (!visible || tab !== "search") return;
-
-    const message = pickGqlErrorMessage(searchError);
-
-    const currentSearchKey = SEARCH_KEY_CANDIDATES[searchKeyIndex] || "name";
-    const currentPageKey = SEARCH_PAGE_KEY_CANDIDATES[pageKeyIndex] || "limit";
-
-    if (isUnknownInputFieldError(message, currentSearchKey)) {
-      const next = searchKeyIndex + 1;
-      if (next < SEARCH_KEY_CANDIDATES.length) setSearchKeyIndex(next);
-      return;
-    }
-
-    if (isUnknownInputFieldError(message, currentPageKey)) {
-      if (suggestsField(message, "limit")) {
-        setPageKeyIndex(
-          Math.max(0, SEARCH_PAGE_KEY_CANDIDATES.indexOf("limit")),
-        );
-        return;
-      }
-      if (suggestsField(message, "first")) {
-        setPageKeyIndex(
-          Math.max(0, SEARCH_PAGE_KEY_CANDIDATES.indexOf("first")),
-        );
-        return;
-      }
-      const next = pageKeyIndex + 1;
-      if (next < SEARCH_PAGE_KEY_CANDIDATES.length) setPageKeyIndex(next);
-      return;
-    }
-  }, [searchError, visible, tab, searchKeyIndex, pageKeyIndex]);
-
-  const searchResults = useMemo(() => {
-    if (typeof search !== "undefined")
-      return Array.isArray(search) ? search : [];
-    if (!HAS_SEARCH_GQL) return [];
-    if ((query || "").trim().length < SEARCH_MIN_CHARS) return [];
-    return normalizeSearch(searchData);
-  }, [search, searchData, query]);
-
-  const searching =
-    tab === "search" &&
-    HAS_SEARCH_GQL &&
-    (query || "").trim().length >= SEARCH_MIN_CHARS &&
-    (searchLoading ||
-      networkStatus === 1 ||
-      networkStatus === 2 ||
-      networkStatus === 4);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [visible, tab, query, search]);
 
   /* ------------------------------ selection & list ------------------------------ */
 
-  const manualIds = useMemo(() => {
-    if (!manual) return [];
-    return manual
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(looksLikeCardCode);
-  }, [manual]);
-
-  const manualResultItems = useMemo(
-    () =>
-      manualIds.map((id) => {
-        const candidates = buildImageCandidatesFromCode(id, "");
-        const image = candidates[0] || "";
-        return { id, name: id, image };
-      }),
-    [manualIds],
-  );
-
-  const list = useMemo(() => {
-    if (tab === "collection") return myCollection;
-    if (HAS_SEARCH_GQL) return searchResults;
-    return manualResultItems;
-  }, [tab, myCollection, searchResults, manualResultItems]);
+  const searchResults = typeof search === "undefined" ? found : Array.isArray(search) ? search : [];
+  const list = tab === "collection" ? myCollection : searchResults;
 
   const toggle = (id) => {
     const key = String(id);
@@ -601,11 +236,6 @@ export default function AddCardsDrawer({
 
   const isLoading = tab === "collection" ? collLoading : searching;
   const showEmpty = !isLoading && list.length === 0;
-
-  const searchErrMsg = useMemo(
-    () => pickGqlErrorMessage(searchError),
-    [searchError],
-  );
 
   // ---------------- Adaptive height calculation ----------------
   // When we have a list (results), keep it tall (maxSheetH) so scrolling feels good.
@@ -708,30 +338,15 @@ export default function AddCardsDrawer({
               </View>
 
               {tab === "search" ? (
-                HAS_SEARCH_GQL ? (
-                  <TextInput
-                    value={query}
-                    onChangeText={setQuery}
-                    placeholder={"Search cards… (min " + SEARCH_MIN_CHARS + ")"}
-                    placeholderTextColor={COLORS.textMuted}
-                    style={styles.searchInput}
-                    autoCorrect={false}
-                    autoCapitalize="none"
-                  />
-                ) : (
-                  <TextInput
-                    value={manual}
-                    onChangeText={setManual}
-                    placeholder={
-                      "Search offline: paste codes (e.g. sv05-052, sv05-100)"
-                    }
-                    placeholderTextColor={COLORS.textMuted}
-                    style={styles.searchInput}
-                    autoCorrect={false}
-                    autoCapitalize="none"
-                    multiline
-                  />
-                )
+                <TextInput
+                  value={query}
+                  onChangeText={setQuery}
+                  placeholder={"Search cards… (min " + SEARCH_MIN_CHARS + ")"}
+                  placeholderTextColor={COLORS.textMuted}
+                  style={styles.searchInput}
+                  autoCorrect={false}
+                  autoCapitalize="none"
+                />
               ) : null}
             </View>
 
@@ -758,32 +373,17 @@ export default function AddCardsDrawer({
                 }}
               >
                 {tab === "search" ? (
-                  HAS_SEARCH_GQL ? (
-                    searchError ? (
-                      <>
-                        <Text style={styles.emptyText}>Search failed.</Text>
-                        <Text style={[styles.emptyText, { marginTop: 6 }]}>
-                          {searchErrMsg || "Unknown error"}
-                        </Text>
-                      </>
-                    ) : (query || "").trim().length < SEARCH_MIN_CHARS ? (
-                      <Text style={styles.emptyText}>
-                        {"Type at least " +
-                          SEARCH_MIN_CHARS +
-                          " characters to search."}
-                      </Text>
-                    ) : (
-                      <Text style={styles.emptyText}>No results.</Text>
-                    )
-                  ) : manualIds.length === 0 ? (
+                  searchError ? (
+                    <>
+                      <Text style={styles.emptyText}>Search failed.</Text>
+                      <Text style={[styles.emptyText, { marginTop: 6 }]}>{searchError}</Text>
+                    </>
+                  ) : query.trim().length < SEARCH_MIN_CHARS ? (
                     <Text style={styles.emptyText}>
-                      Paste one or more codes (e.g. sv05-052) separated by
-                      spaces or commas.
+                      {"Type at least " + SEARCH_MIN_CHARS + " characters to search."}
                     </Text>
                   ) : (
-                    <Text style={styles.emptyText}>
-                      No valid codes detected.
-                    </Text>
+                    <Text style={styles.emptyText}>No results.</Text>
                   )
                 ) : collError ? (
                   <Text style={styles.emptyText}>
@@ -829,10 +429,7 @@ export default function AddCardsDrawer({
             <SelectBar
               count={selected.size}
               onAdd={confirm}
-              onClear={() => {
-                setSelected(new Set());
-                setManual("");
-              }}
+              onClear={clear}
               onCancel={handleCancel}
               bottomInset={insets.bottom}
               styleOverride={styles.selectBarOverride}

@@ -8,10 +8,11 @@ export default function InfoCard({
   name,
   number,
   setName,
-  // kept for compatibility; not used visually
-  tcgp,
-  cmkt,
-  average,
+  price,
+  caption, // where the price is from and how old it is
+  variants = [], // [{ key, label }]
+  selected,
+  onSelectVariant,
   hideActions = false,
   onAddToCollection,
   onToggleWishlist,
@@ -21,7 +22,7 @@ export default function InfoCard({
     typeof onAddToCollection === "function" &&
     typeof onToggleWishlist === "function";
 
-  const avgText = typeof average === "number" ? average.toFixed(2) : "—";
+  const priceText = typeof price === "number" ? price.toFixed(2) : "—";
 
   return (
     <View style={styles.infoCard}>
@@ -34,17 +35,36 @@ export default function InfoCard({
 
       <Text style={styles.meta}>{setName || "—"}</Text>
 
-      {/* NEW: Single compact row – Avg + Buttons */}
+      {variants.length > 0 && (
+        <View style={styles.variantRow}>
+          {variants.map(({ key, label }) => {
+            const active = key === selected;
+            return (
+              <Pressable
+                key={key}
+                onPress={() => onSelectVariant?.(key)}
+                style={[styles.variant, active && styles.variantActive]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+              >
+                <Text style={[styles.variantText, active && styles.variantTextActive]}>{label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+
+      {/* Price + buttons */}
       <View style={styles.inlineRow}>
         <View style={styles.avgWrap}>
           <View style={styles.avgIconBubble}>
             <Ionicons name="stats-chart" size={12} color="#fff" />
           </View>
           <View style={styles.avgTextCol}>
-            <Text style={styles.avgCaption}>Average</Text>
+            <Text style={styles.avgCaption}>Price</Text>
             <View style={styles.avgValueRow}>
-              <Text style={styles.avgCurrency}>£</Text>
-              <Text style={styles.avgValue}>{avgText}</Text>
+              {typeof price === "number" && <Text style={styles.avgCurrency}>£</Text>}
+              <Text style={styles.avgValue}>{priceText}</Text>
             </View>
           </View>
         </View>
@@ -67,6 +87,8 @@ export default function InfoCard({
           </>
         )}
       </View>
+
+      {!!caption && <Text style={styles.caption}>{caption}</Text>}
     </View>
   );
 }
@@ -111,7 +133,21 @@ const styles = StyleSheet.create({
     marginBottom: 6,                  // small bottom space before inline row
   },
 
-  /* --- Inline row: Avg + Buttons --- */
+  variantRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 8 },
+  variant: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.background,
+  },
+  variantActive: { backgroundColor: COLORS.accent, borderColor: COLORS.accent },
+  variantText: { color: COLORS.text, fontSize: 12, fontWeight: "700" },
+  variantTextActive: { color: "#fff" },
+  caption: { color: COLORS.textMuted, fontSize: 12, marginTop: 8 },
+
+  /* --- Inline row: price + buttons --- */
   inlineRow: {
     flexDirection: "row",
     alignItems: "center",

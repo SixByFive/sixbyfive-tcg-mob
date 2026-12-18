@@ -1,12 +1,10 @@
-import { useMutation } from "@apollo/client"; // NEW
 import { router, useLocalSearchParams } from "expo-router";
 import React, { useMemo, useState } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import PageHeaderBackSimple from "../components/common/PageHeaderBackSimple";
 import { COLORS } from "../theme/colors";
-
-// CHANGED: import your existing generated document (adjust path if needed)
-import { ResetPasswordDocument } from "../graphql/documents";
+import { resetPassword } from "../lib/authApi";
+import { clearSession } from "../lib/session";
 
 
 export default function ResetPassword() {
@@ -20,39 +18,16 @@ export default function ResetPassword() {
 
   const match = pw1.length >= 8 && pw1 === pw2;
 
-  // NEW: wire up GraphQL mutation using your existing doc
-  const [resetPasswordMutation] = useMutation(ResetPasswordDocument);
-
   const onSave = async () => {
     if (!match || !hasToken || saving) return;
     setSaving(true);
-    setErrorMsg(""); // NEW
-
+    setErrorMsg("");
     try {
-      // CHANGED: call your resolver
-      const { data } = await resetPasswordMutation({
-        variables: { token, newPassword: pw1 },
-      });
-
-      // Tolerate different API shapes: object w/ ok/message OR bare boolean
-      const payload = data?.resetPassword;
-      const ok = payload?.ok === true || payload === true;
-
-      if (!ok) {
-        setErrorMsg(payload?.message || "Could not reset your password. The link may be invalid or expired.");
-        return;
-      }
-
-      // OPTIONAL: if your API returns auth tokens, auto-login here.
-      // if (payload?.auth?.accessToken) {
-      //   await authStore.loginWithTokens(payload.auth);
-      //   router.replace("/");
-      //   return;
-      // }
-
-      router.replace("/auth"); // back to auth on success
+      await resetPassword({ token, password: pw1 });
+      await clearSession(); // the reset ended every session, this device's too
+      router.replace("/auth");
     } catch (err) {
-      setErrorMsg(err?.message || "Network error. Please try again.");
+      setErrorMsg(err.message || "Could not reset your password. The link may be invalid or expired.");
     } finally {
       setSaving(false);
     }

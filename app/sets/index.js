@@ -2,9 +2,7 @@
 // Uses PageHeaderBackSimple for the page header.
 // Keeps the compact horizontal chips + modal era picker.
 
-import { useQuery } from "@apollo/client";
 import { Ionicons } from "@expo/vector-icons";
-import { SearchSetsDocument } from "../../graphql/documents";
 import { useRouter } from "expo-router";
 import React, { useMemo, useState } from "react";
 import {
@@ -21,6 +19,7 @@ import {
 import PageHeaderBackSimple from "../../components/common/PageHeaderBackSimple";
 import SetLogo from "../../components/sets/SetLogo.native";
 import { COLORS } from "../../theme/colors";
+import { useCatalogSets } from "../../utils/catalogSets";
 import inferSetEra from "../../utils/setEra.native";
 
 /* ---------------- Era labels & order ---------------- */
@@ -36,6 +35,9 @@ const ERA_LABELS = {
   swsh: "Sword & Shield",
   sv: "Scarlet & Violet",
   me: "Mega Evolutions",
+  pop: "POP Series",
+  tk: "Trainer Kits",
+  mcds: "McDonald's Collections",
   misc: "Special / Misc",
 };
 
@@ -51,8 +53,18 @@ const ERA_ORDER = [
   "ex",
   "ecard",
   "wotc",
+  "mcds",
+  "pop",
+  "tk",
   "misc",
 ];
+
+// The era a set is listed under: the web app's rules, with any "sv" code filed under Scarlet & Violet
+function eraOf(set) {
+  if (String(set.code).toLowerCase().startsWith("sv")) return "sv";
+  const era = String(inferSetEra(set)).toLowerCase();
+  return ERA_LABELS[era] ? era : "misc";
+}
 function eraRank(key) {
   const k = (key || "misc").toLowerCase();
   const idx = ERA_ORDER.indexOf(k);
@@ -90,32 +102,28 @@ function compareByCode(a, b) {
   return 0;
 }
 
-const PAGE_SIZE = 500;
-
 export default function SetsIndexScreen() {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [eraFilter, setEraFilter] = useState("all");
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  const { data, loading, error } = useQuery(SearchSetsDocument, {
-    variables: { query: null, limit: PAGE_SIZE, offset: 0 },
-    fetchPolicy: "cache-first",
-  });
+  const { sets: catalogSets, loading, error, reload } = useCatalogSets();
 
-  const sets = useMemo(() => {
-    const raw = Array.isArray(data?.cardsearchSets) ? data.cardsearchSets : [];
-    return raw
-      .map((s) => ({
-        code: s.code,
-        name: s.name || String(s.code).toUpperCase(),
-        totalCards: Number.isFinite(s.total) ? s.total : null,
-        era: inferSetEra(s),
-        abbr: s.abbr ?? null,
-        series: s.series ?? null,
-      }))
-      .sort(compareByCode);
-  }, [data]);
+  const sets = useMemo(
+    () =>
+      catalogSets
+        .map((s) => ({
+          code: s.code,
+          name: s.name,
+          totalCards: Number.isFinite(s.total) ? s.total : null,
+          era: eraOf(s),
+          abbr: s.abbr,
+          series: s.series ?? null,
+        }))
+        .sort(compareByCode),
+    [catalogSets],
+  );
 
   const erasInData = useMemo(() => {
     const present = Array.from(new Set(sets.map((s) => s.era || "misc")));
@@ -153,7 +161,7 @@ export default function SetsIndexScreen() {
   }, [sets, query, eraFilter]);
 
   /* ---------- Loading / Error ---------- */
-  if (loading) {
+  if (loading && !sets.length) {
     return (
       <View
         style={[
@@ -166,7 +174,7 @@ export default function SetsIndexScreen() {
       </View>
     );
   }
-  if (error) {
+  if (error && !sets.length) {
     return (
       <View style={[styles.screen, { padding: 16 }]}>
         <View
@@ -181,6 +189,9 @@ export default function SetsIndexScreen() {
           <Text style={[styles.muted, { marginTop: 6 }]} selectable>
             {String(error.message)}
           </Text>
+          <Pressable onPress={reload} style={styles.applyBtn} accessibilityRole="button">
+            <Text style={styles.applyText}>Try again</Text>
+          </Pressable>
         </View>
       </View>
     );

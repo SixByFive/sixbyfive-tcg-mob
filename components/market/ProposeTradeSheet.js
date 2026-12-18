@@ -15,13 +15,13 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useApolloClient, useMutation } from "@apollo/client";
 import { COLORS } from "../../theme/colors";
 import CardImage from "../common/CardImage";
+import { CONDITION_INFO } from "../../utils/listingCondition";
 import {
   MyCollectionForTradeDocument,
   MyWalletDocument,
   InitiateTradeDocument,
 } from "../../graphql/documents";
 
-const COND_COLOR = { NM: "#10b981", LP: "#eab308", MP: "#f97316", PL: "#ef4444" };
 
 function fmt(n, currency = "GBP") {
   try { return new Intl.NumberFormat("en-GB", { style: "currency", currency }).format(Number(n) || 0); }
@@ -223,8 +223,8 @@ export default function ProposeTradeSheet({ listing, visible, onClose }) {
                   </Text>
                   <View style={styles.summaryBadges}>
                     {listing.condition && (
-                      <View style={[styles.condBadge, { backgroundColor: (COND_COLOR[listing.condition] || "#6b7280") + "33" }]}>
-                        <Text style={[styles.condBadgeText, { color: COND_COLOR[listing.condition] || "#6b7280" }]}>
+                      <View style={[styles.condBadge, { backgroundColor: (CONDITION_INFO[listing.condition]?.color || "#6b7280") + "33" }]}>
+                        <Text style={[styles.condBadgeText, { color: CONDITION_INFO[listing.condition]?.color || "#6b7280" }]}>
                           {listing.condition}
                         </Text>
                       </View>

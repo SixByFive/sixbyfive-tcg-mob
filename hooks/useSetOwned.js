@@ -20,8 +20,6 @@ const LocalCardSetCompletionDocument = parse(`
     cardSetCompletion(setCode: $setCode) {
       ownedCardIds
       total
-      cardIds
-      items { cardId }
     }
   }
 `);
@@ -191,9 +189,12 @@ export default function useSetOwned(set) {
       console.log("[useSetOwned] finalOwnedIds.len", finalOwnedIds.length);
     }
 
+    // one saved entry per variant, so the same card can be listed more than once
+    const owned = new Set(finalOwnedIds);
+
     return {
-      ownedSet: new Set(finalOwnedIds),
-      completedCount: finalOwnedIds.length,
+      ownedSet: owned,
+      completedCount: owned.size,
       totalCards,
     };
   }, [completionData, collectionData, set, setCode]);

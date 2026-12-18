@@ -1,0 +1,64 @@
+# What EAS Build leaves out of the upload. An .easignore REPLACES .gitignore for this, so everything from .gitignore is repeated here,
+# plus what a build never needs: the scan evaluation tool (about 2 GB of photos, cached images and models) and local native folders
+# (EAS makes its own).
+
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+app-example
+.vscode/settings.json
+.env
+*.zip
+android/app/src/main/res/mipmap-mdpi/ic_launcher_round.webp
+/android
+/.claude
+.pnp.cjs
+.pnp.loader.mjs
+.yarn/install-state.gz
+
+# not part of the app
+/tools
+/android
+/ios
+/.claude
+/.intent
+/dist
+/__tests__
+/credentials
+*.jks
+*.log
