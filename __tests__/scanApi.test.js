@@ -21,7 +21,7 @@ const failure = () => scanPhoto("file:///p.jpg").catch((e) => e);
 describe("scanPhoto", () => {
   it("sends the file as the body with the session token, and gives the matches", async () => {
     answer(200, JSON.stringify({ matches: [{ cardId: "sv01-001", score: 0.9 }] }));
-    await expect(scanPhoto("file:///p.jpg")).resolves.toEqual({ matches: [{ cardId: "sv01-001", score: 0.9 }], scanId: null });
+    await expect(scanPhoto("file:///p.jpg")).resolves.toEqual({ matches: [{ cardId: "sv01-001", score: 0.9 }], scanId: null, quota: null });
     expect(FileSystem.uploadAsync).toHaveBeenCalledWith("http://gateway.test/scan", "file:///p.jpg", {
       httpMethod: "POST",
       uploadType: 0,
@@ -29,9 +29,18 @@ describe("scanPhoto", () => {
     });
   });
 
+  it("passes on the day's quota, and says so when the daily limit stops a scan", async () => {
+    answer(200, JSON.stringify({ matches: [], quota: { used: 3, limit: 50 } }));
+    await expect(scanPhoto("file:///p.jpg")).resolves.toMatchObject({ quota: { used: 3, limit: 50 } });
+    answer(429, JSON.stringify({ code: "daily_limit", error: "You've used your 50 scans for today.", quota: { used: 50, limit: 50 } }));
+    expect(await failure()).toMatchObject({ status: 429, message: "You've used your 50 scans for today.", quota: { used: 50, limit: 50 } });
+    answer(429, "{}"); // the per-minute limit keeps its own words
+    expect(await failure()).toMatchObject({ message: expect.stringMatching(/Too many/), quota: null });
+  });
+
   it("allows the photo to be kept only when told to", async () => {
     answer(200, JSON.stringify({ matches: [], scanId: "abc" }));
-    await expect(scanPhoto("file:///p.jpg", { share: true })).resolves.toEqual({ matches: [], scanId: "abc" });
+    await expect(scanPhoto("file:///p.jpg", { share: true })).resolves.toMatchObject({ matches: [], scanId: "abc" });
     expect(FileSystem.uploadAsync.mock.calls[0][2].headers["x-scan-share"]).toBe("1");
   });
 

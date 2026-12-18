@@ -51,3 +51,15 @@ describe("scan photo sharing", () => {
     await expect(getScanShare("u3")).resolves.toBeNull();
   });
 });
+
+describe("scan strip states", () => {
+  const { stateOf } = require("../components/scan/ScanStrip");
+  const done = (score) => ({ status: "done", chosen: 0, options: [{ card: card("a"), score }] });
+
+  it("says whether a card is being identified, matched, to check, or failed", () => {
+    expect(stateOf({ status: "matching" })).toBe("matching");
+    expect(stateOf({ status: "failed" })).toBe("failed");
+    expect(stateOf(done(0.9))).toBe("matched");
+    expect(stateOf(done(0.5))).toBe("check");
+  });
+});

@@ -14,6 +14,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import PageHeaderBackSimple from "../components/common/PageHeaderBackSimple";
 import ScanReview from "../components/scan/ScanReview";
+import ScanStrip, { LatestLine } from "../components/scan/ScanStrip";
 import ShareConsent from "../components/scan/ShareConsent";
 import { useCollectionWishlistActions } from "../hooks/useCollectionWishlistActions";
 import { useMeQuery } from "../hooks/useMeQuery";
@@ -51,6 +52,8 @@ export default function ScanScreen() {
   const [reviewing, setReviewing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [added, setAdded] = useState(0);
+  const [quota, setQuota] = useState(null); // { used, limit } for today, from the server
+  const left = quota?.limit == null ? null : Math.max(0, quota.limit - quota.used);
 
   const update = (key, patch) => setItems((list) => list.map((i) => (i.key === key ? { ...i, ...patch } : i)));
 
@@ -89,7 +92,8 @@ export default function ScanScreen() {
 
   const match = (key, uri) =>
     limit(async () => {
-      const { matches, scanId } = await scanPhoto(uri, { share: share === true });
+      const { matches, scanId, quota: latest } = await scanPhoto(uri, { share: share === true });
+      if (latest) setQuota(latest);
       const cards = await fetchCardsBatch(matches.map((m) => m.cardId));
       const byId = new Map(cards.map((card) => [card.id, card]));
       const options = matches
@@ -97,7 +101,10 @@ export default function ScanScreen() {
         .map((m) => ({ card: byId.get(m.cardId), score: m.score }));
       if (!options.length) throw new Error("No matching card was found.");
       update(key, { status: "done", error: null, scanId, options, chosen: 0, variant: null });
-    }).catch((e) => update(key, { status: "failed", error: e?.message || "The card could not be scanned." }));
+    }).catch((e) => {
+      if (e?.quota) setQuota(e.quota); // the daily limit
+      update(key, { status: "failed", error: e?.message || "The card could not be scanned." });
+    });
 
   const takePhoto = async () => {
     if (!camera.current || !ready || shooting) return;
@@ -164,7 +171,13 @@ export default function ScanScreen() {
     <PageHeaderBackSimple
       title={reviewing ? "Check your cards" : "Scan cards"}
       subtitle={
-        reviewing ? `${items.length} scanned` : added ? `${added} added this session` : "Fit one card in the frame"
+        reviewing
+          ? `${items.length} scanned`
+          : left !== null
+            ? `${left} ${left === 1 ? "scan" : "scans"} left today`
+            : added
+              ? `${added} added this session`
+              : "Fit one card in the frame"
       }
       onBack={reviewing ? showCamera : undefined}
     />
@@ -214,7 +227,6 @@ export default function ScanScreen() {
   }
 
   const last = items[items.length - 1];
-  const lastName = last?.status === "done" ? selectionOf(last)?.card.name : null;
 
   return page(
     <>
@@ -236,11 +248,8 @@ export default function ScanScreen() {
       </View>
 
       {problem ? <Text style={styles.error}>{problem}</Text> : null}
-      {last ? (
-        <Text style={[styles.message, last.status === "failed" && styles.error]} numberOfLines={2}>
-          {last.status === "matching" ? "Identifying…" : last.status === "failed" ? last.error : lastName}
-        </Text>
-      ) : null}
+      <LatestLine item={last} />
+      <ScanStrip items={items} onOpen={() => setReviewing(true)} />
 
       <View style={[styles.shutterRow, { paddingBottom: insets.bottom + 16 }]}>
         <Pressable
@@ -252,9 +261,9 @@ export default function ScanScreen() {
           <Ionicons name={torch ? "flash" : "flash-off"} size={24} color={COLORS.text} />
         </Pressable>
         <Pressable
-          style={[styles.shutter, (!ready || shooting) && styles.disabled]}
+          style={[styles.shutter, (!ready || shooting || left === 0) && styles.disabled]}
           onPress={takePhoto}
-          disabled={!ready || shooting}
+          disabled={!ready || shooting || left === 0}
           accessibilityRole="button"
           accessibilityLabel="Take photo"
         />
@@ -286,7 +295,7 @@ const styles = StyleSheet.create({
   cameraWrap: { width: "100%", aspectRatio: 3 / 4, backgroundColor: "#000", overflow: "hidden" },
   overlay: { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center" },
   frame: { width: "80%", aspectRatio: 63 / 88, borderWidth: 2, borderColor: "#fff", borderRadius: 14 },
-  shutterRow: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingTop: 8 },
+  shutterRow: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingTop: 2 },
   shutter: { width: 68, height: 68, borderRadius: 34, backgroundColor: "#fff", borderWidth: 5, borderColor: COLORS.accent },
   side: { width: 72, height: 48, alignItems: "center", justifyContent: "center" },
   finish: { width: 72, alignItems: "center", gap: 4 },

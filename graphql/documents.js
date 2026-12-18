@@ -542,6 +542,8 @@ export const MySubscriptionDocument = gql`
   query MySubscription {
     mySubscription {
       id
+      source
+      manageUrl
       status
       cancelAtPeriodEnd
       currentPeriodStart

@@ -13,6 +13,18 @@ import {
 } from "react-native";
 import { useQuery, useMutation } from "@apollo/client";
 
+import { useMeQuery } from "../../hooks/useMeQuery";
+import { getOfferings, purchasePackage, purchasesEnabled, startPurchases } from "../../lib/purchases";
+import {
+  isStoreSource,
+  packageFor,
+  purchaseErrorMessage,
+  storeName,
+  storePriceLabel,
+  waitFor,
+  wasCancelled,
+} from "../../utils/storePlans";
+
 import PageHeaderBackSimple from "../../components/common/PageHeaderBackSimple";
 import FeatureRow from "../../components/subscriptions/FeatureRow";
 import PlanCard from "../../components/subscriptions/PlanCard";
@@ -20,7 +32,6 @@ import { COLORS } from "../../theme/colors";
 import {
   SubscriptionPlansDocument,
   MySubscriptionDocument,
-  CreateSubscriptionDocument,
   UpdateSubscriptionDocument,
 } from "../../graphql/documents";
 
@@ -78,12 +89,26 @@ export default function Subscriptions() {
   const { data: plansData, loading: plansLoading } = useQuery(SubscriptionPlansDocument, {
     fetchPolicy: "cache-and-network",
   });
-  const { data: subData, loading: subLoading } = useQuery(MySubscriptionDocument, {
+  const { data: subData, loading: subLoading, refetch: refetchSub } = useQuery(MySubscriptionDocument, {
     fetchPolicy: "cache-and-network",
   });
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [checkoutError, setCheckoutError] = useState(null);
-  const [createSubscription] = useMutation(CreateSubscriptionDocument);
+  const { data: me } = useMeQuery();
+  const [offerings, setOfferings] = useState(null); // the store's products and prices, once purchasing is set up
+
+  // Purchases are tagged with the SixByFive user id, so the server knows whose subscription they are
+  React.useEffect(() => {
+    if (!purchasesEnabled || !me?.me?.id) return undefined;
+    let live = true;
+    startPurchases(me.me.id)
+      .then((started) => (started ? getOfferings() : null))
+      .then((result) => live && setOfferings(result))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [me?.me?.id]);
   const [updateSubscription] = useMutation(UpdateSubscriptionDocument, {
     refetchQueries: [{ query: MySubscriptionDocument }],
   });
@@ -108,9 +133,12 @@ export default function Subscriptions() {
       const key = (plan.name || "").toLowerCase();
       const content = PLAN_CONTENT[key] ?? {};
       const numPrice = Number(plan.price);
+      const storePackage = packageFor(offerings, plan.name, plan.interval);
       let price;
       if (!plan.price || numPrice === 0) {
         price = "Free";
+      } else if (storePackage) {
+        price = storePriceLabel(storePackage, plan.interval) ?? `£${numPrice.toFixed(2)}/mo`; // the store's price, as it requires
       } else if (plan.interval === "year") {
         price = `£${numPrice.toFixed(2)}/yr  (£${(numPrice / 12).toFixed(2)}/mo)`;
       } else {
@@ -127,10 +155,11 @@ export default function Subscriptions() {
         cta: content.cta ?? "Get started",
         features,
         hasStripe: Boolean(plan.stripePriceIdMonthly || plan.stripePriceIdYearly),
+        storePackage,
         highlighted: key === "collector",
       };
     });
-  }, [freePlans, paidPlans]);
+  }, [freePlans, paidPlans, offerings]);
 
   const currentSub = subData?.mySubscription;
   const currentPlanId = currentSub?.plan?.id;
@@ -160,6 +189,28 @@ export default function Subscriptions() {
 
   const selectedPlan = displayPlans.find((p) => p.id === selected);
 
+  // Subscribing in the app goes through the store (Google Play / App Store), never a web page. The server hears of it from
+  // RevenueCat a moment later, so wait for it to show up before moving on.
+  const buyInApp = async (plan) => {
+    setCheckoutLoading(true);
+    try {
+      await purchasePackage(plan.storePackage);
+      const arrived = await waitFor(async () => {
+        const { data } = await refetchSub();
+        const sub = data?.mySubscription;
+        return sub?.plan?.name === plan.name && (sub.status === "active" || sub.status === "trialing");
+      });
+      if (!arrived) {
+        Alert.alert("Thank you", "Your purchase went through. It can take a minute to show up here.");
+      }
+      router.push({ pathname: "/subscriptions/manage", params: { planName: plan.name } });
+    } catch (e) {
+      if (!wasCancelled(e)) setCheckoutError(purchaseErrorMessage(e));
+    } finally {
+      setCheckoutLoading(false);
+    }
+  };
+
   const handleSubscribe = async (planId) => {
     const plan = displayPlans.find((p) => p.id === planId);
     if (!plan) return;
@@ -171,13 +222,32 @@ export default function Subscriptions() {
       return;
     }
 
-    // No Stripe price — just show manage page
-    if (!plan.hasStripe) {
+    const isFree = !plan.price || plan.price === "Free";
+
+    // Free: nothing to buy, so the manage page
+    if (isFree) {
       router.push("/subscriptions/manage");
       return;
     }
 
-    const isFree = !plan.price || plan.price === "Free";
+    const hasActiveSub =
+      currentSub && (currentSub.status === "active" || currentSub.status === "trialing");
+
+    // Bought in a store: it is changed and cancelled there, and a second one must not be started
+    if (hasActiveSub && isStoreSource(currentSub.source)) {
+      Alert.alert(
+        "Managed in " + storeName(currentSub.source),
+        "Plans bought in the app are changed in the store.",
+        [
+          { text: "Not now", style: "cancel" },
+          ...(currentSub.manageUrl
+            ? [{ text: "Open " + storeName(currentSub.source), onPress: () => Linking.openURL(currentSub.manageUrl) }]
+            : []),
+        ]
+      );
+      return;
+    }
+
     const hasActivePaidSub =
       currentSub &&
       (currentSub.status === "active" || currentSub.status === "trialing") &&
@@ -186,7 +256,7 @@ export default function Subscriptions() {
       Number(currentSub.plan.price) > 0;
 
     // Existing paid subscriber switching plans → updateSubscription (prorated, no redirect)
-    if (hasActivePaidSub && !isFree) {
+    if (hasActivePaidSub && plan.hasStripe) {
       Alert.alert(
         `Switch to ${plan.name}?`,
         `Your plan will change immediately with prorated billing. You'll be charged the difference or credited accordingly.`,
@@ -214,17 +284,18 @@ export default function Subscriptions() {
       return;
     }
 
-    // New subscriber or downgrading to free → Stripe Checkout
-    setCheckoutLoading(true);
-    try {
-      const { data } = await createSubscription({ variables: { planId } });
-      const url = data?.createSubscription?.url;
-      if (url) await Linking.openURL(url);
-    } catch (e) {
-      setCheckoutError(e.message || "Checkout failed. Please try again.");
-    } finally {
-      setCheckoutLoading(false);
+    // Already subscribed some other way (the website, say): the manage page
+    if (hasActiveSub) {
+      router.push("/subscriptions/manage");
+      return;
     }
+
+    // New subscriber: the store's purchase sheet
+    if (plan.storePackage) {
+      await buyInApp(plan);
+      return;
+    }
+    Alert.alert("Not available yet", "Subscriptions can't be started in the app yet.");
   };
 
   const loading = plansLoading || subLoading;
@@ -295,7 +366,8 @@ export default function Subscriptions() {
           {/* Renewal copy */}
           {selectedPlan && selectedPlan.price !== "Free" && (
             <Text style={styles.small}>
-              Renews at {selectedPlan.price}. Cancel anytime via the billing portal.
+              Renews at {selectedPlan.price}.{" "}
+              {selectedPlan.storePackage ? "Cancel anytime in the store." : "Cancel anytime via the billing portal."}
             </Text>
           )}
 

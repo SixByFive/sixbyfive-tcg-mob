@@ -11,10 +11,11 @@ const UPLOAD_TIMEOUT_MS = 25000;
 export const UNSURE_BELOW = 0.65;
 
 export class ScanError extends Error {
-  constructor(message, { status = null } = {}) {
+  constructor(message, { status = null, quota = null } = {}) {
     super(message);
     this.name = "ScanError";
     this.status = status;
+    this.quota = quota; // set when the daily limit stopped the scan
   }
 }
 
@@ -35,7 +36,7 @@ function withTimeout(promise, ms) {
 }
 
 /**
- * `{ matches, scanId }` for the JPEG at `uri`. `share` allows the server to keep the photo (utils/scanShare); `scanId` is
+ * `{ matches, scanId, quota }` for the JPEG at `uri`. `quota` is `{ used, limit }` for the day (limit null: none), or null. `share` allows the server to keep the photo (utils/scanShare); `scanId` is
  * null unless it did (see reportScan).
  * Rejects with a ScanError whose message is fit to show.
  */
@@ -70,11 +71,15 @@ export async function scanPhoto(uri, { share = false } = {}) {
   }
   if (res.status !== 200) {
     // a 400 is about this photo ("too dark to read"), so the server's own words are the useful ones
-    const own = res.status === 400 && typeof payload?.error === "string" ? payload.error : null;
-    throw new ScanError(own ?? MESSAGES[res.status] ?? "The card could not be scanned. Please try again.", { status: res.status });
+    const dailyLimit = res.status === 429 && payload?.code === "daily_limit";
+    const own = (res.status === 400 || dailyLimit) && typeof payload?.error === "string" ? payload.error : null;
+    throw new ScanError(own ?? MESSAGES[res.status] ?? "The card could not be scanned. Please try again.", {
+      status: res.status,
+      quota: dailyLimit ? payload.quota ?? null : null,
+    });
   }
   if (!Array.isArray(payload?.matches)) throw new ScanError("The server sent an answer that could not be read.");
-  return { matches: payload.matches, scanId: payload.scanId ?? null };
+  return { matches: payload.matches, scanId: payload.scanId ?? null, quota: payload.quota ?? null };
 }
 
 /**
