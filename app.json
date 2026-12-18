@@ -2,7 +2,7 @@
   "expo": {
     "name": "SixByFive TCG",
     "slug": "sbf-tcg-mobile",
-    "version": "2.2.0",
+    "version": "2.3.0",
     "orientation": "portrait",
     "icon": "./assets/images/logo.png",
     "scheme": "tcgmobile",
@@ -89,7 +89,7 @@
       "EXPO_PUBLIC_GRAPHQL_ENDPOINT": "https://backendtcg.sixbyfive.com/graphql",
       "EXPO_PUBLIC_ASSET_BASE_URL": "https://backendtcg.sixbyfive.com",
       "EXPO_PUBLIC_SOCKET_URL": "https://backendtcg.sixbyfive.com",
-      "EXPO_PUBLIC_DEV_MODE": true,
+      "EXPO_PUBLIC_DEV_MODE": false,
       "EXPO_PUBLIC_REVENUECAT_ANDROID_KEY": "goog_DTWamVDjoMbWlTyhrwZsyyeNSQz",
       "EXPO_PUBLIC_REVENUECAT_IOS_KEY": "",
       "EXPO_PUBLIC_REVENUECAT_TEST_KEY": "test_vtdEckruYdVPNEaNcorOKeWvAXn",
