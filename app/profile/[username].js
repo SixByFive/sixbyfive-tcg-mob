@@ -4,7 +4,6 @@
 //
 // CHANGES:
 // - ADD: Persist LAST profile route to SecureStore for Home Hub -> Continue
-// - KEEP: Bulletproof achievements fetching via userAchievements(userId) only
 // - KEEP: SegmentTabs normalization + resilient userId resolution
 
 import { gql, useQuery } from "@apollo/client";
@@ -74,7 +73,6 @@ const fmtDate = (d) => {
 
 /**
  * Schema-safe public userProfile query.
- * NOTE: achievements is NOT on Profile, so do not request it here.
  */
 const USER_PROFILE_PUBLIC = gql`
   query UserProfile_Public($username: String!) {
@@ -130,7 +128,7 @@ const USER_PROFILE_PUBLIC = gql`
 
 /**
  * Normalize SegmentTabs output defensively.
- * Some tab components return label (e.g. "Achievements") instead of key ("achievements").
+ * Some tab components return label (e.g. "Binders") instead of key ("binders").
  * This ensures we always work with the canonical keys.
  */
 function normalizeTabValue(value) {
@@ -219,7 +217,7 @@ export default function PublicProfile() {
     const resolvedUserId = p.user?.id || p.userId || p.id;
 
     const vmObj = {
-      id: resolvedUserId, // userId used by collection/wishlist/binders/achievements
+      id: resolvedUserId, // userId used by collection/wishlist/binders
       username: uname,
       avatar: avatarResolved,
       profile: {
